@@ -182,7 +182,7 @@ static uint16_t rate = RATE; // Adjustable rate to support multiple drive modes 
   extern DW rtDW_Left, rtDW_Right;
   static WheelLimits wheel_limits;
   #ifdef BALL_PIT_RAMP_TRACE
-    // Travel-direction requests in Q4 RPM and final signed FOC input commands.
+    // Travel-direction requests in sixteenths of an RPM and final signed FOC input commands.
     static volatile struct {
       uint32_t tick;
       int16_t request_l, request_r, applied_l, applied_r;
@@ -367,15 +367,15 @@ int main(void) {
         #else
         const int right_sign = -1;
         #endif
-        pwml = wheel_motor_command(left_sign * wheel_limits.output_q4[0], wheel_limits.gain[0]);
-        pwmr = wheel_motor_command(right_sign * wheel_limits.output_q4[1], wheel_limits.gain[1]);
+        pwml = wheel_motor_command(left_sign * wheel_limits.output_rpm_x16[0], wheel_limits.gain[0]);
+        pwmr = wheel_motor_command(right_sign * wheel_limits.output_rpm_x16[1], wheel_limits.gain[1]);
         cmdL = left_sign * pwml;
         cmdR = right_sign * pwmr;
         #ifdef BALL_PIT_RAMP_TRACE
           unsigned i = ramp_trace_next;
           ramp_trace[i].tick = now_ms;
-          ramp_trace[i].request_l = wheel_limits.request_q4[0];
-          ramp_trace[i].request_r = wheel_limits.request_q4[1];
+          ramp_trace[i].request_l = wheel_limits.request_rpm_x16[0];
+          ramp_trace[i].request_r = wheel_limits.request_rpm_x16[1];
           ramp_trace[i].applied_l = pwml;
           ramp_trace[i].applied_r = pwmr;
           ramp_trace[i].mode = ctrlModReq;

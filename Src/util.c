@@ -235,13 +235,13 @@ static uint8_t standstillAcv = 0;
 #ifdef BALL_PIT_USART
 // The uploader compares the same two flash values that initialize both motor controllers.
 const volatile struct {
-  int16_t current_q4;
-  int16_t speed_q4;
+  int16_t current_adc_counts_x16;
+  int16_t speed_rpm_x16;
 } ball_pit_image_limits __attribute__((section(".ball_pit_limits"))) = {
-  (I_MOT_MAX * A2BIT_CONV) << 4, BALL_PIT_FORWARD_Q4
+  (I_MOT_MAX * A2BIT_CONV) << 4, BALL_PIT_FORWARD_RPM_X16
 };
 _Static_assert(I_MOT_MAX * A2BIT_CONV > 0 && I_MOT_MAX * A2BIT_CONV <= INT16_MAX / 16, "Invalid motor current limit");
-_Static_assert(BALL_PIT_FORWARD_Q4 >= 4 && BALL_PIT_FORWARD_Q4 <= INT16_MAX, "Invalid motor speed limit");
+_Static_assert(BALL_PIT_FORWARD_RPM_X16 >= 4 && BALL_PIT_FORWARD_RPM_X16 <= INT16_MAX, "Invalid motor speed limit");
 #endif
 
 void BLDC_Init(void) {
@@ -251,8 +251,8 @@ void BLDC_Init(void) {
   rtP_Left.z_ctrlTypSel         = CTRL_TYP_SEL;
   rtP_Left.b_diagEna            = DIAG_ENA;
   #ifdef BALL_PIT_USART
-  rtP_Left.i_max                = ball_pit_image_limits.current_q4;
-  rtP_Left.n_max                = ball_pit_image_limits.speed_q4;
+  rtP_Left.i_max                = ball_pit_image_limits.current_adc_counts_x16;
+  rtP_Left.n_max                = ball_pit_image_limits.speed_rpm_x16;
   #else
   rtP_Left.i_max                = (I_MOT_MAX * A2BIT_CONV) << 4;        // fixdt(1,16,4)
   rtP_Left.n_max                = N_MOT_MAX << 4;                       // fixdt(1,16,4)
