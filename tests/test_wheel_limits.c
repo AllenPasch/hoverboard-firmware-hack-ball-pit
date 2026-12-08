@@ -75,7 +75,7 @@ static void limits_and_transitions(void) {
   hold(&m, 0, 0, 160);
   assert(!m.l.output_q4[0] && !m.l.output_q4[1]);
 
-  m = rig(160, 80);  // Tighter donor and unequal native controller scales.
+  m = rig(160, 80);  // Smaller, unequal native controller scales.
   hold(&m, 0, 1000, 160);
   assert(m.l.output_q4[0] == m.l.output_q4[1] && m.l.output_q4[0] <= 80);
   assert(m.l.output_q4[0] > 64);

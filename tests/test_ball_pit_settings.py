@@ -1,78 +1,21 @@
-"""Exercise the actual boot gate, flash reader, UART receiver and final motor outputs in two ARM firmware images."""
+"""Exercise fixed motor limits, UART handling and final motor outputs in the compiled ARM firmware."""
 import math
 import struct
 import sys
+import tempfile
+from pathlib import Path
 
 from elftools.dwarf.dwarf_expr import DWARFExprParser
 from elftools.elf.elffile import ELFFile
-from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_MCLASS, UC_MODE_THUMB
+from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_MCLASS, UC_MODE_THUMB
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R12, UC_ARM_REG_SP
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.upload_ball_pit import candidate, donor_limits
+from test_ball_pit_upload import BLANK, DEFAULTS, HEADER1, PAGE, PAGE0, entries, image_with_limits, record
+
 FLASH, RAM = 0x08000000, 0x20000000
-PAGE0, ERASE1, HEADER1, JOURNAL1 = 0x10000, 0x18000, 0x20000, 0x30000
-PAGE = 2048
-BLANK = b'\xff' * (256 * 1024)
-DEFAULTS = (12000, 835)  # 15 A in controller units; floor(2.5 km/h on 254 mm tyres × 16 RPM units)
 REGS = (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)
-
-
-def record(current=6000, speed=80):
-    return [0x1002, current, speed, 2, -1000, 0, 1000, 2, -1000, 0, 1000]
-
-
-def entries(values):
-    return list(enumerate(values, 1000))
-
-
-def store(page, pairs):
-    data = bytearray(BLANK)
-    struct.pack_into('<H', data, PAGE0 if page == 0 else HEADER1, 0)
-    offset = PAGE0 + 4 if page == 0 else JOURNAL1
-    for i, (address, value) in enumerate(pairs):
-        struct.pack_into('<HH', data, offset + 4*i, value & 0xffff, address)
-    return data
-
-
-def changed(data, offset, value):
-    data = bytearray(data)
-    struct.pack_into('<H', data, offset, value)
-    return data
-
-
-def fixtures(allow_empty):
-    saved = entries(record())
-    empty = DEFAULTS if allow_empty else None
-    yield 'erased', BLANK, empty
-    yield 'formatted empty', store(0, []), empty
-    yield 'formatted empty on second page', store(1, []), empty
-    yield 'complete', store(0, saved), (6000, 80)
-    yield 'tighter current only', store(0, entries(record(2400, 2400))), (2400, DEFAULTS[1])
-    yield 'saved 10 RPM ceiling', store(0, entries(record(12000, 160))), (12000, 160)
-    yield 'tighter speed only', store(0, entries(record(16000, 64))), (12000, 64)
-    yield 'newest complete save', store(0, saved + entries(record(16000, 2400))), DEFAULTS
-    # The donor transfers the overflowing field first, copies the other fields, then finishes the save.
-    for pivot in (0, 5, 10):
-        prefix = [saved[pivot]] + saved[:pivot] + saved[pivot+1:]
-        yield f'completed rollover at {pivot}', store(1, prefix + saved[pivot+1:]), (6000, 80)
-        if pivot < 10:
-            yield f'interrupted save after rollover at {pivot}', store(1, prefix + saved[pivot+1:-1]), None
-    yield 'incomplete first save', store(0, saved[:-1]), None
-    yield 'incomplete second save', store(0, saved + saved[:4]), None
-    yield 'missing field', store(0, saved[:4] + saved[5:]), None
-    yield 'torn data before address', store(0, saved + [(0xffff, 0x1002)]), None
-    yield 'foreign field', store(0, saved + [(1011, 2)]), None
-    yield 'both pages valid', changed(store(0, saved), HEADER1, 0), None
-    yield 'interrupted transfer', changed(store(0, saved), HEADER1, 0xeeee), None
-    yield 'bad header', changed(BLANK, PAGE0, 0x1234), None
-    yield 'trace of erase at wrong address', changed(BLANK, ERASE1+PAGE-2, 0), None
-    yield 'dirty last halfword of second header page', changed(BLANK, HEADER1+PAGE-2, 0), None
-    yield 'dirty last halfword of second data page', changed(BLANK, JOURNAL1+PAGE-2, 0), None
-    yield 'gap then a valid-looking entry', changed(store(0, saved), PAGE0+PAGE-2, 1000), None
-    for field, value in [(0, 0x1102), (1, 0), (1, -1), (2, 0), (2, -1), (2, 1),
-                         (3, 0x0102), (4, 0), (5, 20), (5, 200), (6, -1000), (7, 1), (8, 0), (9, -200), (10, 0)]:
-        row = record()
-        row[field] = value
-        yield f'invalid field {field} = {value}', store(0, entries(row)), None
 
 
 class Image:
@@ -105,14 +48,14 @@ class Image:
                     else:
                         self.offsets[name] = attr.value
 
-    def cpu(self, data, density=256):
+    def cpu(self, data):
         cpu = Uc(UC_ARCH_ARM, UC_MODE_MCLASS | UC_MODE_THUMB)
         cpu.mem_map(FLASH, len(BLANK))
         cpu.mem_map(RAM, 48 * 1024)
         cpu.mem_map(0x40000000, 0x24000)
         cpu.mem_map(0x1ffff000, 0x1000)
         cpu.mem_write(FLASH, bytes(data))
-        cpu.mem_write(0x1ffff7e0, struct.pack('<H', density))
+        cpu.mem_write(0x1ffff7e0, struct.pack('<H', 256))
         for addr, body in self.segments:
             cpu.mem_write(addr, body)
         return cpu
@@ -153,8 +96,8 @@ class Image:
         assert completed[HEADER1:HEADER1+2] == bytes(2) and completed[PAGE0:PAGE0+PAGE] == BLANK[:PAGE]
         return interrupted, completed
 
-    def boot(self, data, expected, density=256, motion=False):
-        cpu = self.cpu(data, density)
+    def boot(self, data, expected=DEFAULTS, motion=False):
+        cpu = self.cpu(data)
         sym = self.symbols
         # Substitute only peripheral setup, pin reads, UART DMA startup, sound and delays.
         for name in ('HAL_Init', 'HAL_NVIC_SetPriorityGrouping', 'HAL_NVIC_SetPriority', 'SystemClock_Config',
@@ -163,12 +106,10 @@ class Image:
                      'HAL_UART_Receive_DMA', 'UART_DisableRxErrors'):
             if name in sym:
                 cpu.mem_write(sym[name] & ~1, b'\x00\x20\x70\x47')  # return 0
-        # A boot-time erase/format is itself a failure, even if a later boot would appear blank.
-        def flash_write(*_):
-            raise AssertionError('boot tried to erase or program donor flash')
-        for name in ('HAL_FLASHEx_Erase', 'HAL_FLASH_Program'):
-            if name in sym:
-                cpu.hook_add(UC_HOOK_CODE, flash_write, begin=sym[name] & ~1, end=sym[name] & ~1)
+        def settings_access(*_):
+            raise AssertionError('motor firmware accessed donor settings')
+        cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, settings_access,
+                     begin=FLASH + PAGE0, end=FLASH + len(BLANK) - 1)
         cpu.mem_write(sym['buzzerTimer'], struct.pack('<I', 1000))
         cpu.reg_write(UC_ARM_REG_SP, RAM + 0xbff0)
         def run(start, end):
@@ -196,20 +137,19 @@ class Image:
             cpu.context_restore(dispatch)
         command(0, 0)
         run(sym['readCommand'], sym['wheel_limits_update'])
-        assert bool(cpu.mem_read(sym['enable'], 1)[0]) == (expected is not None)
-        assert bool(cpu.reg_read(REGS[2])) == (expected is not None)
+        assert cpu.mem_read(sym['enable'], 1)[0]
+        assert cpu.reg_read(REGS[2])
         assert cpu.reg_read(REGS[3]) == 0 and struct.unpack('<i', cpu.mem_read(cpu.reg_read(UC_ARM_REG_SP), 4))[0] == 0
-        if expected is not None:
-            for motor in ('rtP_Left', 'rtP_Right'):
-                actual = tuple(struct.unpack('<h', cpu.mem_read(sym[motor] + self.offsets[f], 2))[0]
-                               for f in ('i_max', 'n_max'))
-                assert actual == expected, (motor, actual, expected)
+        for motor in ('rtP_Left', 'rtP_Right'):
+            actual = tuple(struct.unpack('<h', cpu.mem_read(sym[motor] + self.offsets[f], 2))[0]
+                           for f in ('i_max', 'n_max'))
+            assert actual == expected, (motor, actual, expected)
         for value in (0, -1, 1, -1000, 1000):
             for steer, speed in ((value, 0), (0, value)):
                 command(steer, speed)
                 call('readCommand')
                 cmds = signed_pair('input1')[1], signed_pair('input2')[1]
-                assert cmds == ((steer, speed) if expected is not None else (0, 0)), cmds
+                assert cmds == (steer, speed), cmds
         command(0, 0)
         call('readCommand')
         for steer, speed, header, corrupt in ((1, 0, 0xabce, False), (0, 0, 0xabce, True),
@@ -229,9 +169,9 @@ class Image:
         cpu.context_restore(dispatch)
         command(0, 1000)
         run(sym['readCommand'], sym['wheel_limits_update'])
-        assert bool(cpu.mem_read(sym['enable'], 1)[0]) == (expected is not None)
+        assert cpu.mem_read(sym['enable'], 1)[0]
         assert cpu.reg_read(REGS[3]) == 0
-        assert struct.unpack('<i', cpu.mem_read(cpu.reg_read(UC_ARM_REG_SP), 4))[0] == (1000 if expected else 0)
+        assert struct.unpack('<i', cpu.mem_read(cpu.reg_read(UC_ARM_REG_SP), 4))[0] == 1000
 
         if motion:
             # Feed real frames, run the real foreground loop down to the two PWM variables,
@@ -396,21 +336,29 @@ class Image:
 
 
 if __name__ == '__main__':
-    required, blank_allowed, stock = sys.argv[1:]
+    normal, stock = sys.argv[1:]
+    try:
+        candidate(stock)
+    except ValueError as exc:
+        assert 'fixed motor limits' in str(exc)
+    else:
+        raise AssertionError('Accepted an image without fixed ball-pit limits')
     interrupted, completed = Image(stock).donor_rollover()
-    for path, allow_empty in ((required, False), (blank_allowed, True)):
-        image = Image(path)
-        cases = list(fixtures(allow_empty))
-        cases.extend([('original writer interrupted', interrupted, None),
-                      ('original writer completed', completed, (4500, 96))])
-        for name, data, expected in cases:
-            try:
-                for _ in range(2):
-                    image.boot(data, expected)
-            except Exception as exc:
-                raise AssertionError(f'{path}: {name}') from exc
-        image.boot(store(0, entries(record())), None, density=128)
-        image.boot(store(0, entries(record(12000, 2400))), DEFAULTS, motion=True)
-        assert not {'EE_Init', 'EE_WriteVariable', 'HAL_FLASH_Program', 'HAL_FLASHEx_Erase',
-                    'updateCurSpdLim', 'adcCalibLim'}.intersection(image.symbols)
-        print(f'{len(cases)} storage fixtures passed twice, plus wrong density; empty defaults = {allow_empty}')
+    assert donor_limits(completed) == (4500, 96)
+    try:
+        donor_limits(interrupted)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Accepted unfinished save from the original firmware')
+    image = Image(normal)
+    assert not {'ball_pit_read_settings', 'EE_ReadBallPitSettings', 'EE_ReadVariable', 'EE_Init',
+                'EE_WriteVariable', 'HAL_FLASH_Program', 'HAL_FLASHEx_Erase',
+                'updateCurSpdLim', 'adcCalibLim'}.intersection(image.symbols)
+    image.boot(BLANK, motion=True)
+    image.boot(completed)  # Raw boot must use the image limits even with legacy records present.
+    with tempfile.TemporaryDirectory() as tmp:
+        lower = Path(tmp)/'lower.elf'
+        image_with_limits(normal, lower, 6000, 80)
+        Image(lower).boot(BLANK, (6000, 80))
+    print('Both motor controllers use the fixed image limits without reading or writing donor storage.')

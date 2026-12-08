@@ -160,15 +160,8 @@
 #define CTRL_TYP_SEL    FOC_CTRL        // [-] Control type selection: COM_CTRL, SIN_CTRL, FOC_CTRL (default)
 #ifdef BALL_PIT_USART
   #include "wheel_limits.h"
-  #include "ball_pit_settings.h"
   #define BALL_PIT_STOP_SETTLE_MS 500U   // Both wheel targets and Hall RPM must stay zero before releasing a link-loss brake.
   #define BALL_PIT_FEEDBACK_RELEASED 0x8000U  // High bit of the 16-bit feedback LED word.
-  #ifndef BALL_PIT_ALLOW_EMPTY_SETTINGS
-    #define BALL_PIT_ALLOW_EMPTY_SETTINGS 0  // Only for a donor commissioned with documented empty storage.
-  #endif
-  #if BALL_PIT_ALLOW_EMPTY_SETTINGS != 0 && BALL_PIT_ALLOW_EMPTY_SETTINGS != 1
-    #error BALL_PIT_ALLOW_EMPTY_SETTINGS must be 0 or 1.
-  #endif
   #define CTRL_MOD_REQ  SPD_MODE
 #else
   #define CTRL_MOD_REQ  VLT_MODE        // [-] Control mode request: OPEN_MODE, VLT_MODE (default), SPD_MODE, TRQ_MODE. SPD_MODE and TRQ_MODE require FOC.
@@ -350,8 +343,8 @@
  
   // #define DUAL_INPUTS                 //  UART*(Primary) + SIDEBOARD(Auxiliary). Uncomment this to use Dual-inputs
   #ifdef BALL_PIT_USART
-    #define PRI_INPUT1 BALL_PIT_UART_AXIS
-    #define PRI_INPUT2 BALL_PIT_UART_AXIS
+    #define PRI_INPUT1           2, -1000, 0, 1000, 0     // Fixed signed UART axis with exact neutral.
+    #define PRI_INPUT2           PRI_INPUT1
   #else
     #define PRI_INPUT1           3, -1000, 0, 1000, 0     // TYPE, MIN, MID, MAX, DEADBAND. See INPUT FORMAT section
     #define PRI_INPUT2           3, -1000, 0, 1000, 0

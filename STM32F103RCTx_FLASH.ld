@@ -77,6 +77,7 @@ SECTIONS
   .rodata :
   {
     . = ALIGN(4);
+    KEEP(*(.ball_pit_limits))
     *(.rodata)         /* .rodata sections (constants, strings, etc.) */
     *(.rodata*)        /* .rodata* sections (constants, strings, etc.) */
     . = ALIGN(4);
@@ -124,7 +125,7 @@ SECTIONS
     . = ALIGN(4);
     _edata = .;        /* define a global symbol at data end */
   } >RAM AT> FLASH
-  ASSERT(!DEFINED(EE_ReadBallPitSettings) || LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(FLASH) + 64K,
+  ASSERT(!DEFINED(ball_pit_image_limits) || LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(FLASH) + 64K,
          "Ball-pit image overlaps donor settings at 0x08010000")
 
   

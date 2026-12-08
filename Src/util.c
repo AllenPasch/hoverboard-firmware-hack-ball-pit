@@ -232,16 +232,29 @@ static uint8_t standstillAcv = 0;
  
 /* =========================== Initialization Functions =========================== */
 
+#ifdef BALL_PIT_USART
+// The uploader compares the same two flash values that initialize both motor controllers.
+const volatile struct {
+  int16_t current_q4;
+  int16_t speed_q4;
+} ball_pit_image_limits __attribute__((section(".ball_pit_limits"))) = {
+  (I_MOT_MAX * A2BIT_CONV) << 4, BALL_PIT_FORWARD_Q4
+};
+_Static_assert(I_MOT_MAX * A2BIT_CONV > 0 && I_MOT_MAX * A2BIT_CONV <= INT16_MAX / 16, "Invalid motor current limit");
+_Static_assert(BALL_PIT_FORWARD_Q4 >= 4 && BALL_PIT_FORWARD_Q4 <= INT16_MAX, "Invalid motor speed limit");
+#endif
+
 void BLDC_Init(void) {
   /* Set BLDC controller parameters */ 
   rtP_Left.b_angleMeasEna       = 0;            // Motor angle input: 0 = estimated angle, 1 = measured angle (e.g. if encoder is available)
   rtP_Left.z_selPhaCurMeasABC   = 0;            // Left motor measured current phases {Green, Blue} = {iA, iB} -> do NOT change
   rtP_Left.z_ctrlTypSel         = CTRL_TYP_SEL;
   rtP_Left.b_diagEna            = DIAG_ENA;
-  rtP_Left.i_max                = (I_MOT_MAX * A2BIT_CONV) << 4;        // fixdt(1,16,4)
   #ifdef BALL_PIT_USART
-  rtP_Left.n_max                = BALL_PIT_FORWARD_Q4;
+  rtP_Left.i_max                = ball_pit_image_limits.current_q4;
+  rtP_Left.n_max                = ball_pit_image_limits.speed_q4;
   #else
+  rtP_Left.i_max                = (I_MOT_MAX * A2BIT_CONV) << 4;        // fixdt(1,16,4)
   rtP_Left.n_max                = N_MOT_MAX << 4;                       // fixdt(1,16,4)
   #endif
   rtP_Left.b_fieldWeakEna       = FIELD_WEAK_ENA; 
@@ -280,8 +293,7 @@ void Input_Lim_Init(void) {     // Input Limitations - ! Do NOT touch !
   }
 }
 
-bool Input_Init(void) {
-  bool settings_valid = true;
+void Input_Init(void) {
   #if defined(CONTROL_PPM_LEFT) || defined(CONTROL_PPM_RIGHT)
     PPM_Init();
   #endif
@@ -306,13 +318,8 @@ bool Input_Init(void) {
   #endif
 
   #if defined(BALL_PIT_USART)
-    BallPitSettings limits = {rtP_Left.i_max, rtP_Left.n_max};
-    settings_valid = EE_ReadBallPitSettings(&limits);
-    input1[0].typ = input2[0].typ = settings_valid ? BALL_PIT_UART_TYPE : 0;
-    if (settings_valid) {
-      rtP_Left.i_max = rtP_Right.i_max = limits.current_q4;
-      rtP_Left.n_max = rtP_Right.n_max = limits.speed_q4;
-    }
+    input1[0].typ = input1[0].typDef;
+    input2[0].typ = input2[0].typDef;
   #elif !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER)
     uint16_t writeCheck, readVal;
     HAL_FLASH_Unlock();
@@ -412,7 +419,6 @@ bool Input_Init(void) {
     LCD_SetLocation(&lcd,  8, 0); LCD_WriteString(&lcd, "m(");
     LCD_SetLocation(&lcd, 14, 0); LCD_WriteString(&lcd, "m)");
   #endif
-  return settings_valid;
 }
 
 /**

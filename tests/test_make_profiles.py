@@ -20,7 +20,7 @@ def check(root):
                    'EXTRA_CFLAGS=', 'PYTHON=echo', *args]
             return subprocess.check_output(cmd, env=env, text=True)
 
-        for profile in ('VARIANT_USART', 'BALL_PIT_USART', 'BALL_PIT_USART_EMPTY_DONOR'):
+        for profile in ('VARIANT_USART', 'BALL_PIT_USART'):
             make(profile, '-s', 'all')
             upload = make(profile, '-s', 'flash').strip()
             if profile == 'VARIANT_USART':
@@ -35,8 +35,9 @@ def check(root):
         assert unknown == f'tools/upload_ball_pit.py {root}/VARIANT_USART/hover.elf', unknown
 
         rebuild = make('BALL_PIT_USART', '-n', '-W', 'Inc/wheel_limits.h', 'all')
-        assert 'Src/wheel_limits.c' in rebuild and 'Src/main.c' in rebuild and 'hover.elf' in rebuild, rebuild
+        assert all(path in rebuild for path in ('Src/wheel_limits.c', 'Src/util.c', 'Src/main.c', 'hover.elf')), rebuild
         assert 'Src/BLDC_controller_data.c' not in rebuild, rebuild
+        assert 'Src/util.c' in make('BALL_PIT_USART', '-n', '-W', 'Inc/config.h', 'all')
         changed = make('BALL_PIT_USART', '-n', 'EXTRA_CFLAGS=-DBALL_PIT_TRACK_MM=800', 'all')
         assert 'Src/wheel_limits.c' in changed, changed
         # A marker in the actual ELF must also protect a build selected through compiler flags.

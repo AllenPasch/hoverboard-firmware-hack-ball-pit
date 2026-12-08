@@ -214,10 +214,7 @@
 /* Exported types ------------------------------------------------------------*/
 /* Exported macro ------------------------------------------------------------*/
 /* Exported functions ------------------------------------------------------- */
-#ifdef BALL_PIT_USART
-#include "ball_pit_settings.h"
-bool EE_ReadBallPitSettings(BallPitSettings *limits);
-#else
+#ifndef BALL_PIT_USART
 uint16_t EE_Init(void);
 uint16_t EE_ReadVariable(uint16_t VirtAddress, uint16_t* Data);
 uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data);

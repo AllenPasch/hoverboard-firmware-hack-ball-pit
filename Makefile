@@ -43,7 +43,6 @@ Src/system_stm32f1xx.c \
 Src/setup.c \
 Src/control.c \
 Src/comms.c \
-Src/ball_pit_settings.c \
 Src/wheel_limits.c \
 Src/util.c \
 Src/main.c \
@@ -125,9 +124,7 @@ CFLAGS += -MMD -MP -MF"$(@:%.o=%.d)" -MT"$@"
 # Choose variant from env var
 # make -e VARIANT=VARIANT_ADC
 
-ifeq ($(VARIANT),BALL_PIT_USART_EMPTY_DONOR)
-CFLAGS += -DBALL_PIT_USART -DBALL_PIT_ALLOW_EMPTY_SETTINGS=1
-else ifneq ($(VARIANT), )
+ifneq ($(strip $(VARIANT)),)
 CFLAGS += -D $(VARIANT)
 endif
 
@@ -159,8 +156,8 @@ SETTINGS_TEST_DIR = $(abspath $(BUILD_DIR))/settings-tests
 .PHONY: test-ball-pit-settings
 test-ball-pit-settings:
 	$(PYTHON) tests/test_make_profiles.py "$(SETTINGS_TEST_DIR)"
-	$(PYTHON) tests/test_ball_pit_settings.py "$(SETTINGS_TEST_DIR)/BALL_PIT_USART/hover.elf" "$(SETTINGS_TEST_DIR)/BALL_PIT_USART_EMPTY_DONOR/hover.elf" "$(SETTINGS_TEST_DIR)/VARIANT_USART/hover.elf"
-	$(PYTHON) tests/test_ball_pit_upload.py "$(SETTINGS_TEST_DIR)/BALL_PIT_USART/hover.elf" "$(SETTINGS_TEST_DIR)/BALL_PIT_USART_EMPTY_DONOR/hover.elf"
+	$(PYTHON) tests/test_ball_pit_settings.py "$(SETTINGS_TEST_DIR)/BALL_PIT_USART/hover.elf" "$(SETTINGS_TEST_DIR)/VARIANT_USART/hover.elf"
+	$(PYTHON) tests/test_ball_pit_upload.py "$(SETTINGS_TEST_DIR)/BALL_PIT_USART/hover.elf"
 
 
 #######################################
@@ -201,10 +198,11 @@ clean:
 	-rm -fR .dep $(BUILD_DIR)
 
 .PHONY: flash
+# Recognise the previous image marker as well, so stale ELFs still go through the guard.
 flash: $(OUT)/$(TARGET).bin
 	@symbols=$$($(PREFIX)nm "$(OUT)/$(TARGET).elf") || exit 1; \
-	if test -z "$$symbols" || test -n "$(filter BALL_PIT_USART BALL_PIT_USART_EMPTY_DONOR,$(VARIANT))" || \
-	   printf '%s\n' "$$symbols" | grep -q ' ball_pit_policy$$'; then \
+	if test -z "$$symbols" || test -n "$(filter BALL_PIT_%,$(VARIANT))" || \
+	   printf '%s\n' "$$symbols" | grep -Eq ' (ball_pit_image_limits|ball_pit_policy)$$'; then \
 		$(PYTHON) tools/upload_ball_pit.py "$(OUT)/$(TARGET).elf"; \
 	else \
 		st-flash --reset write "$<" 0x8000000; \
