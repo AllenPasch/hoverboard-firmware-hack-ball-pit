@@ -43,7 +43,7 @@ Src/system_stm32f1xx.c \
 Src/setup.c \
 Src/control.c \
 Src/comms.c \
-Src/wheel_limits.c \
+Src/ball_pit_wheel_limits.c \
 Src/util.c \
 Src/main.c \
 Src/bldc.c \
@@ -146,9 +146,9 @@ all: $(OUT)/$(TARGET).elf $(OUT)/$(TARGET).hex $(OUT)/$(TARGET).bin
 HOST_CC ?= cc
 .PHONY: test-wheel-limits
 test-wheel-limits: | $(OUT)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -IInc tests/test_wheel_limits.c Src/wheel_limits.c -lm -o $(OUT)/test_wheel_limits
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -IInc tests/test_wheel_limits.c Src/ball_pit_wheel_limits.c -lm -o $(OUT)/test_wheel_limits
 	$(OUT)/test_wheel_limits
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -DBALL_PIT_TRACK_MM=600 -IInc tests/test_wheel_limits.c Src/wheel_limits.c -lm -o $(OUT)/test_narrow_track
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -DBALL_PIT_TRACK_MM=600 -IInc tests/test_wheel_limits.c Src/ball_pit_wheel_limits.c -lm -o $(OUT)/test_narrow_track
 	$(OUT)/test_narrow_track
 
 PYTHON ?= python3

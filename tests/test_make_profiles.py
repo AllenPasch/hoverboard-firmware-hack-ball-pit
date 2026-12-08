@@ -34,12 +34,12 @@ def check(root):
         unknown = make('VARIANT_USART', '-s', f'PREFIX={tools}/unknown-', 'flash').strip()
         assert unknown == f'tools/upload_ball_pit.py {root}/VARIANT_USART/hover.elf', unknown
 
-        rebuild = make('BALL_PIT_USART', '-n', '-W', 'Inc/wheel_limits.h', 'all')
-        assert all(path in rebuild for path in ('Src/wheel_limits.c', 'Src/util.c', 'Src/main.c', 'hover.elf')), rebuild
+        rebuild = make('BALL_PIT_USART', '-n', '-W', 'Inc/ball_pit_wheel_limits.h', 'all')
+        assert all(path in rebuild for path in ('Src/ball_pit_wheel_limits.c', 'Src/util.c', 'Src/main.c', 'hover.elf')), rebuild
         assert 'Src/BLDC_controller_data.c' not in rebuild, rebuild
         assert 'Src/util.c' in make('BALL_PIT_USART', '-n', '-W', 'Inc/config.h', 'all')
         changed = make('BALL_PIT_USART', '-n', 'EXTRA_CFLAGS=-DBALL_PIT_TRACK_MM=800', 'all')
-        assert 'Src/wheel_limits.c' in changed, changed
+        assert 'Src/ball_pit_wheel_limits.c' in changed, changed
         # A marker in the actual ELF must also protect a build selected through compiler flags.
         flags = 'EXTRA_CFLAGS=-DBALL_PIT_USART'
         make('VARIANT_USART', '-s', flags, 'all')

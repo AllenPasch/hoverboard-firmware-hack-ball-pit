@@ -1,5 +1,5 @@
-#ifndef WHEEL_LIMITS_H
-#define WHEEL_LIMITS_H
+#ifndef BALL_PIT_WHEEL_LIMITS_H
+#define BALL_PIT_WHEEL_LIMITS_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,9 +16,16 @@
 #define BALL_PIT_ACCEL_RPM_S 5
 #define BALL_PIT_NORMAL_DECEL 0.40   // m/s²
 #define BALL_PIT_HARD_DECEL   0.60   // m/s²
-// Both profiles reach peak braking in 0.8 s: 0.50 and 0.75 m/s³ respectively.
-enum { WHEEL_TICK_MS = 25, BRAKE_RISE_MS = 800, BRAKE_SAMPLES = BRAKE_RISE_MS / WHEEL_TICK_MS };
+enum {
+  // Five nominal 5 ms main-loop periods give a 0.125 RPM step at 5 RPM/s.
+  WHEEL_TICK_MS = 25,
+  // With enough starting speed to reach peak braking, rise time from zero deceleration is peak deceleration / jerk.
+  // Normal gives 0.40 / 0.50 = 0.8 s. Hard gives 0.60 / 0.75 = 0.8 s.
+  BRAKE_RISE_MS = 800,
+  BRAKE_SAMPLES = BRAKE_RISE_MS / WHEEL_TICK_MS
+};
 #define WHEEL_MPS_PER_RPM (3.141592653589793 * BALL_PIT_TYRE_MM / 60000.0)
+// Q4 speed has four fractional bits. One stored count represents 1/16 RPM.
 #define BALL_PIT_FORWARD_Q4 ((int)(BALL_PIT_FORWARD_KMH * 16 / (3.6 * WHEEL_MPS_PER_RPM)))
 
 typedef struct {
