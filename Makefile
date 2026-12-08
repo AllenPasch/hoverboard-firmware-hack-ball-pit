@@ -11,8 +11,12 @@ DEBUG = 1
 # optimization
 OPT = -Og
 
-# Build path
+# BUILD_DIR is a root, including when a caller overrides it.
 BUILD_DIR = build
+OUT := $(BUILD_DIR)/$(or $(VARIANT),default)
+ifneq ($(strip $(EXTRA_CFLAGS)),)
+OUT := $(OUT)-$(word 1,$(shell printf '%s\n' '$(subst ','"'"',$(EXTRA_CFLAGS))' | cksum))
+endif
 
 ######################################
 # source
@@ -39,6 +43,7 @@ Src/system_stm32f1xx.c \
 Src/setup.c \
 Src/control.c \
 Src/comms.c \
+Src/ball_pit_wheel_limits.c \
 Src/util.c \
 Src/main.c \
 Src/bldc.c \
@@ -107,18 +112,19 @@ C_INCLUDES =  \
 ASFLAGS = $(MCU) $(AS_DEFS) $(AS_INCLUDES) $(OPT) -Wall -fdata-sections -ffunction-sections
 
 CFLAGS = $(MCU) $(C_DEFS) $(C_INCLUDES) $(OPT) -Wall -fdata-sections -ffunction-sections -std=gnu11
+CFLAGS += $(EXTRA_CFLAGS)
 
 ifeq ($(DEBUG), 1)
 CFLAGS += -g -gdwarf-2
 endif
 
 # Generate dependency information
-CFLAGS += -MMD -MP -MF"$(@:%.o=%.d)" -MT"$(@:%.o=%.d)"
+CFLAGS += -MMD -MP -MF"$(@:%.o=%.d)" -MT"$@"
 
 # Choose variant from env var
 # make -e VARIANT=VARIANT_ADC
 
-ifneq ($(VARIANT), )
+ifneq ($(strip $(VARIANT)),)
 CFLAGS += -D $(VARIANT)
 endif
 
@@ -132,39 +138,55 @@ LDSCRIPT = STM32F103RCTx_FLASH.ld
 # libraries
 LIBS = -lc -lm -lnosys
 LIBDIR =
-LDFLAGS = $(MCU) -specs=nano.specs -T$(LDSCRIPT) $(LIBDIR) $(LIBS) -Wl,-Map=$(BUILD_DIR)/$(TARGET).map,--cref -Wl,--gc-sections
+LDFLAGS = $(MCU) -specs=nano.specs -T$(LDSCRIPT) $(LIBDIR) $(LIBS) -Wl,-Map=$(OUT)/$(TARGET).map,--cref -Wl,--gc-sections
 
 # default action: build all
-all: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex $(BUILD_DIR)/$(TARGET).bin
+all: $(OUT)/$(TARGET).elf $(OUT)/$(TARGET).hex $(OUT)/$(TARGET).bin
+
+HOST_CC ?= cc
+.PHONY: test-wheel-limits
+test-wheel-limits: | $(OUT)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -IInc tests/test_wheel_limits.c Src/ball_pit_wheel_limits.c -lm -o $(OUT)/test_wheel_limits
+	$(OUT)/test_wheel_limits
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -DBALL_PIT_TRACK_MM=600 -IInc tests/test_wheel_limits.c Src/ball_pit_wheel_limits.c -lm -o $(OUT)/test_narrow_track
+	$(OUT)/test_narrow_track
+
+PYTHON ?= python3
+SETTINGS_TEST_DIR = $(abspath $(BUILD_DIR))/settings-tests
+.PHONY: test-ball-pit-settings
+test-ball-pit-settings:
+	$(PYTHON) tests/test_make_profiles.py "$(SETTINGS_TEST_DIR)"
+	$(PYTHON) tests/test_ball_pit_settings.py "$(SETTINGS_TEST_DIR)/BALL_PIT_USART/hover.elf" "$(SETTINGS_TEST_DIR)/VARIANT_USART/hover.elf"
+	$(PYTHON) tests/test_ball_pit_upload.py "$(SETTINGS_TEST_DIR)/BALL_PIT_USART/hover.elf"
 
 
 #######################################
 # build the application
 #######################################
 # list of objects
-OBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(C_SOURCES:.c=.o)))
+OBJECTS = $(addprefix $(OUT)/,$(notdir $(C_SOURCES:.c=.o)))
 vpath %.c $(sort $(dir $(C_SOURCES)))
 # list of ASM program objects
-OBJECTS += $(addprefix $(BUILD_DIR)/,$(notdir $(ASM_SOURCES:.s=.o)))
+OBJECTS += $(addprefix $(OUT)/,$(notdir $(ASM_SOURCES:.s=.o)))
 vpath %.s $(sort $(dir $(ASM_SOURCES)))
 
-$(BUILD_DIR)/%.o: %.c Inc/config.h Makefile | $(BUILD_DIR)
-	$(CC) -c $(CFLAGS) -Wa,-a,-ad,-alms=$(BUILD_DIR)/$(notdir $(<:.c=.lst)) $< -o $@
+$(OUT)/%.o: %.c Makefile | $(OUT)
+	$(CC) -c $(CFLAGS) -Wa,-a,-ad,-alms=$(OUT)/$(notdir $(<:.c=.lst)) $< -o $@
 
-$(BUILD_DIR)/%.o: %.s Inc/config.h Makefile | $(BUILD_DIR)
+$(OUT)/%.o: %.s Makefile | $(OUT)
 	$(AS) -c $(CFLAGS) $< -o $@
 
-$(BUILD_DIR)/$(TARGET).elf: $(OBJECTS) Makefile
+$(OUT)/$(TARGET).elf: $(OBJECTS) $(LDSCRIPT) Makefile
 	$(CC) $(OBJECTS) $(LDFLAGS) -o $@
 	$(SZ) $@
 
-$(BUILD_DIR)/%.hex: $(BUILD_DIR)/%.elf | $(BUILD_DIR)
+$(OUT)/%.hex: $(OUT)/%.elf | $(OUT)
 	$(HEX) $< $@
 
-$(BUILD_DIR)/%.bin: $(BUILD_DIR)/%.elf | $(BUILD_DIR)
+$(OUT)/%.bin: $(OUT)/%.elf | $(OUT)
 	$(BIN) $< $@
 
-$(BUILD_DIR):
+$(OUT):
 	mkdir -p $@
 
 format:
@@ -175,8 +197,16 @@ format:
 clean:
 	-rm -fR .dep $(BUILD_DIR)
 
-flash:
-	st-flash --reset write $(BUILD_DIR)/$(TARGET).bin 0x8000000
+.PHONY: flash
+# Recognise the previous image marker as well, so stale ELFs still go through the guard.
+flash: $(OUT)/$(TARGET).bin
+	@symbols=$$($(PREFIX)nm "$(OUT)/$(TARGET).elf") || exit 1; \
+	if test -z "$$symbols" || test -n "$(filter BALL_PIT_%,$(VARIANT))" || \
+	   printf '%s\n' "$$symbols" | grep -Eq ' (ball_pit_image_limits|ball_pit_policy)$$'; then \
+		$(PYTHON) tools/upload_ball_pit.py "$(OUT)/$(TARGET).elf"; \
+	else \
+		st-flash --reset write "$<" 0x8000000; \
+	fi
 
 unlock:
 	openocd -f interface/stlink-v2.cfg -f target/stm32f1x.cfg -c init -c "reset halt" -c "stm32f1x unlock 0"
@@ -184,6 +214,6 @@ unlock:
 #######################################
 # dependencies
 #######################################
--include $(shell mkdir .dep 2>/dev/null) $(wildcard .dep/*)
+-include $(OBJECTS:.o=.d)
 
 # *** EOF ***

@@ -22,6 +22,7 @@
 #define UTIL_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 
 // Rx Structures USART
@@ -80,12 +81,19 @@ void beepLong(uint8_t freq);
 void beepShort(uint8_t freq);
 void beepShortMany(uint8_t cnt, int8_t dir);
 void calcAvgSpeed(void);
+#ifndef BALL_PIT_USART
 void adcCalibLim(void);
 void updateCurSpdLim(void);
+#endif
 void standstillHold(void);
 void electricBrake(uint16_t speedBlend, uint8_t reverseDir);
 void cruiseControl(uint8_t button);
 int  checkInputType(int16_t min, int16_t mid, int16_t max);
+
+#ifdef BALL_PIT_USART
+#define BALL_PIT_HARD_STOP_FRAME 0xABCEu
+extern bool ballPitHardStop;
+#endif
 
 // Input Functions
 void calcInputCmd(InputStruct *in, int16_t out_min, int16_t out_max);

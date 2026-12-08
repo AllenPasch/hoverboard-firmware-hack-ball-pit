@@ -22,6 +22,9 @@
   //#define VARIANT_SKATEBOARD  // Variant for SKATEBOARD build
 #endif
 // ########################### END OF VARIANT SELECTION ############################
+#if defined(BALL_PIT_USART) && !defined(VARIANT_USART)
+  #define VARIANT_USART
+#endif
 
 
 // ############################### DO-NOT-TOUCH SETTINGS ###############################
@@ -155,13 +158,22 @@
 
 // Control selections
 #define CTRL_TYP_SEL    FOC_CTRL        // [-] Control type selection: COM_CTRL, SIN_CTRL, FOC_CTRL (default)
-#define CTRL_MOD_REQ    VLT_MODE        // [-] Control mode request: OPEN_MODE, VLT_MODE (default), SPD_MODE, TRQ_MODE. Note: SPD_MODE and TRQ_MODE are only available for CTRL_FOC!
+#ifdef BALL_PIT_USART
+  #include "ball_pit_wheel_limits.h"
+  #define BALL_PIT_STOP_SETTLE_MS 500U   // Both wheel targets and Hall RPM must stay zero before releasing a link-loss brake.
+  // UART Feedback.cmdLed carries sideboard LED commands in its low byte.
+  // Bit 15 confirms that both motor controllers released speed control after a serial timeout.
+  #define BALL_PIT_FEEDBACK_RELEASED 0x8000U
+  #define CTRL_MOD_REQ  SPD_MODE
+#else
+  #define CTRL_MOD_REQ  VLT_MODE        // [-] Control mode request: OPEN_MODE, VLT_MODE (default), SPD_MODE, TRQ_MODE. SPD_MODE and TRQ_MODE require FOC.
+  #define N_MOT_MAX     1000            // [rpm] Maximum motor speed limit
+#endif
 #define DIAG_ENA        1               // [-] Motor Diagnostics enable flag: 0 = Disabled, 1 = Enabled (default)
 
 // Limitation settings
 #define I_MOT_MAX       15              // [A] Maximum single motor current limit
 #define I_DC_MAX        17              // [A] Maximum stage2 DC Link current limit for Commutation and Sinusoidal types (This is the final current protection. Above this value, current chopping is applied. To avoid this make sure that I_DC_MAX = I_MOT_MAX + 2A)
-#define N_MOT_MAX       1000            // [rpm] Maximum motor speed limit
 
 // Field Weakening / Phase Advance
 #define FIELD_WEAK_ENA  0               // [-] Field Weakening / Phase Advance enable flag: 0 = Disabled (default), 1 = Enabled
@@ -332,8 +344,13 @@
   // #define FEEDBACK_SERIAL_USART3      // right sensor board cable, disable if I2C (nunchuk or lcd) is used!
  
   // #define DUAL_INPUTS                 //  UART*(Primary) + SIDEBOARD(Auxiliary). Uncomment this to use Dual-inputs
-  #define PRI_INPUT1             3, -1000, 0, 1000, 0     // TYPE, MIN, MID, MAX, DEADBAND. See INPUT FORMAT section
-  #define PRI_INPUT2             3, -1000, 0, 1000, 0     // TYPE, MIN, MID, MAX, DEADBAND. See INPUT FORMAT section
+  #ifdef BALL_PIT_USART
+    #define PRI_INPUT1           2, -1000, 0, 1000, 0     // Fixed signed UART axis with exact neutral.
+    #define PRI_INPUT2           PRI_INPUT1
+  #else
+    #define PRI_INPUT1           3, -1000, 0, 1000, 0     // TYPE, MIN, MID, MAX, DEADBAND. See INPUT FORMAT section
+    #define PRI_INPUT2           3, -1000, 0, 1000, 0
+  #endif
   #ifdef DUAL_INPUTS
     #define FLASH_WRITE_KEY      0x1102  // Flash memory writing key. Change this key to ignore the input calibrations from the flash memory and use the ones in config.h
     // #define SIDEBOARD_SERIAL_USART2 1   // left sideboard
@@ -692,6 +709,15 @@
 
 
 // ############################### VALIDATE SETTINGS ###############################
+#if defined(BALL_PIT_USART) && (CTRL_TYP_SEL != FOC_CTRL || CTRL_MOD_REQ != SPD_MODE || FIELD_WEAK_ENA || INPUTS_NR != 1 || \
+    defined(CONTROL_SERIAL_USART2) == defined(CONTROL_SERIAL_USART3) || \
+    defined(CONTROL_SERIAL_USART2) != defined(FEEDBACK_SERIAL_USART2) || defined(CONTROL_SERIAL_USART3) != defined(FEEDBACK_SERIAL_USART3) || \
+    defined(CONTROL_ADC) || defined(CONTROL_NUNCHUK) || defined(CONTROL_IBUS) || defined(CONTROL_GAMETRAK) || \
+    defined(CONTROL_PPM_LEFT) || defined(CONTROL_PPM_RIGHT) || defined(CONTROL_PWM_LEFT) || defined(CONTROL_PWM_RIGHT) || \
+    defined(DEBUG_SERIAL_PROTOCOL) || defined(CRUISE_CONTROL_SUPPORT) || defined(MULTI_MODE_DRIVE) || \
+    defined(SIDEBOARD_SERIAL_USART2) || defined(SIDEBOARD_SERIAL_USART3) || defined(VARIANT_TRANSPOTTER))
+  #error The ball-pit ramp needs fixed FOC speed control and one serial input.
+#endif
 #if !defined(VARIANT_ADC) && !defined(VARIANT_USART) && !defined(VARIANT_NUNCHUK) && !defined(VARIANT_PPM) && !defined(VARIANT_PWM) && \
     !defined(VARIANT_IBUS) && !defined(VARIANT_HOVERCAR) && !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER) && !defined(VARIANT_SKATEBOARD)
   #error Variant not defined! Please check platformio.ini or Inc/config.h for available variants.

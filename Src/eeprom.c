@@ -42,6 +42,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "eeprom.h"
 
+#ifndef BALL_PIT_USART
 /* Private typedef -----------------------------------------------------------*/
 /* Private define ------------------------------------------------------------*/
 /* Private macro -------------------------------------------------------------*/
@@ -727,4 +728,5 @@ static uint16_t EE_PageTransfer(uint16_t VirtAddress, uint16_t Data)
   * @}
   */
 
+#endif
 /************************ (C) COPYRIGHT STMicroelectronics *****END OF FILE****/

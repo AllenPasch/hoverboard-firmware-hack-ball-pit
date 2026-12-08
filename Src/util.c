@@ -52,6 +52,9 @@ extern uint8_t buzzerFreq;              // global variable for the buzzer pitch.
 extern uint8_t buzzerPattern;           // global variable for the buzzer pattern. can be 1, 2, 3, 4, 5, 6, 7...
 
 extern uint8_t enable;                  // global variable for motor enable
+#ifdef BALL_PIT_USART
+extern volatile int pwml, pwmr;         // Last applied commands to the two speed controllers.
+#endif
 
 extern uint8_t nunchuk_data[6];
 extern volatile uint32_t timeoutCntGen; // global counter for general timeout counter
@@ -131,7 +134,7 @@ static int16_t INPUT_MAX;             // [-] Input target maximum limitation
 static int16_t INPUT_MIN;             // [-] Input target minimum limitation
 
 
-#if !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER)
+#if !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER) && !defined(BALL_PIT_USART)
   static uint8_t  cur_spd_valid  = 0;
   static uint8_t  inp_cal_valid  = 0;
 #endif
@@ -229,14 +232,31 @@ static uint8_t standstillAcv = 0;
  
 /* =========================== Initialization Functions =========================== */
 
+#ifdef BALL_PIT_USART
+// The uploader compares the same two flash values that initialize both motor controllers.
+const volatile struct {
+  int16_t current_adc_counts_x16;
+  int16_t speed_rpm_x16;
+} ball_pit_image_limits __attribute__((section(".ball_pit_limits"))) = {
+  (I_MOT_MAX * A2BIT_CONV) << 4, BALL_PIT_FORWARD_RPM_X16
+};
+_Static_assert(I_MOT_MAX * A2BIT_CONV > 0 && I_MOT_MAX * A2BIT_CONV <= INT16_MAX / 16, "Invalid motor current limit");
+_Static_assert(BALL_PIT_FORWARD_RPM_X16 >= 4 && BALL_PIT_FORWARD_RPM_X16 <= INT16_MAX, "Invalid motor speed limit");
+#endif
+
 void BLDC_Init(void) {
   /* Set BLDC controller parameters */ 
   rtP_Left.b_angleMeasEna       = 0;            // Motor angle input: 0 = estimated angle, 1 = measured angle (e.g. if encoder is available)
   rtP_Left.z_selPhaCurMeasABC   = 0;            // Left motor measured current phases {Green, Blue} = {iA, iB} -> do NOT change
   rtP_Left.z_ctrlTypSel         = CTRL_TYP_SEL;
   rtP_Left.b_diagEna            = DIAG_ENA;
+  #ifdef BALL_PIT_USART
+  rtP_Left.i_max                = ball_pit_image_limits.current_adc_counts_x16;
+  rtP_Left.n_max                = ball_pit_image_limits.speed_rpm_x16;
+  #else
   rtP_Left.i_max                = (I_MOT_MAX * A2BIT_CONV) << 4;        // fixdt(1,16,4)
   rtP_Left.n_max                = N_MOT_MAX << 4;                       // fixdt(1,16,4)
+  #endif
   rtP_Left.b_fieldWeakEna       = FIELD_WEAK_ENA; 
   rtP_Left.id_fieldWeakMax      = (FIELD_WEAK_MAX * A2BIT_CONV) << 4;   // fixdt(1,16,4)
   rtP_Left.a_phaAdvMax          = PHASE_ADV_MAX << 4;                   // fixdt(1,16,4)
@@ -297,7 +317,10 @@ void Input_Init(void) {
     UART_DisableRxErrors(&huart3);
   #endif
 
-  #if !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER)
+  #if defined(BALL_PIT_USART)
+    input1[0].typ = input1[0].typDef;
+    input2[0].typ = input2[0].typDef;
+  #elif !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER)
     uint16_t writeCheck, readVal;
     HAL_FLASH_Unlock();
     EE_Init();            /* EEPROM Init */
@@ -487,6 +510,7 @@ void calcAvgSpeed(void) {
     speedAvgAbs   = abs(speedAvg);
 }
 
+#ifndef BALL_PIT_USART
  /*
  * Auto-calibration of the ADC Limits
  * This function finds the Minimum, Maximum, and Middle for the ADC input
@@ -660,6 +684,8 @@ void updateCurSpdLim(void) {
 #endif
 }
 
+#endif
+
  /*
  * Standstill Hold Function
  * This function uses Cruise Control to provide an anti-roll functionality at standstill.
@@ -824,7 +850,22 @@ void calcInputCmd(InputStruct *in, int16_t out_min, int16_t out_max) {
   }
 }
 
- /*
+#ifdef BALL_PIT_USART
+static volatile bool hardStopPending;  // A later DMA frame must not erase a short stop pulse.
+bool ballPitHardStop;
+
+static void readBallPitFrame(const volatile SerialCommand *frame) {
+  uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  ballPitHardStop = hardStopPending || frame->start == BALL_PIT_HARD_STOP_FRAME;
+  hardStopPending = false;
+  input1[inIdx].raw = frame->steer;
+  input2[inIdx].raw = frame->speed;
+  __set_PRIMASK(mask);
+}
+#endif
+
+/*
  * Function to read the Input Raw values from various input devices
  */
 void readInputRaw(void) {
@@ -861,6 +902,8 @@ void readInputRaw(void) {
         }
         input1[inIdx].raw = (ibusL_captured_value[0] - 500) * 2;
         input2[inIdx].raw = (ibusL_captured_value[1] - 500) * 2; 
+      #elif defined(BALL_PIT_USART)
+        readBallPitFrame(&commandL);
       #else
         input1[inIdx].raw = commandL.steer;
         input2[inIdx].raw = commandL.speed;
@@ -875,6 +918,8 @@ void readInputRaw(void) {
         }
         input1[inIdx].raw = (ibusR_captured_value[0] - 500) * 2;
         input2[inIdx].raw = (ibusR_captured_value[1] - 500) * 2; 
+      #elif defined(BALL_PIT_USART)
+        readBallPitFrame(&commandR);
       #else
         input1[inIdx].raw = commandR.steer;
         input2[inIdx].raw = commandR.speed;
@@ -937,7 +982,31 @@ void readInputRaw(void) {
     #endif
 }
 
- /*
+#ifdef BALL_PIT_USART
+static bool brakeOnSerialLoss(void) {
+    static enum { IDLE, BRAKING, SETTLING } state;
+    static uint32_t stillSince;
+    if ((!timeoutFlgSerial && state == IDLE) || ctrlModReq != SPD_MODE || !enable ||
+        rtY_Left.z_errCode || rtY_Right.z_errCode || timeoutFlgADC || timeoutFlgGen) {
+        state = IDLE;
+        return false;
+    }
+
+    uint32_t now = HAL_GetTick();
+    if (pwml || pwmr || rtY_Left.n_mot || rtY_Right.n_mot) {
+        state = BRAKING;
+    } else if (state != SETTLING) {
+        // A pivot can have zero average speed, and individual Hall estimates can briefly read zero.
+        state = SETTLING;
+        stillSince = now;
+    } else if (now - stillSince >= BALL_PIT_STOP_SETTLE_MS) {
+        state = IDLE;
+    }
+    return state != IDLE;
+}
+#endif
+
+/*
  * Function to handle the ADC, UART and General timeout (Nunchuk, PPM, PWM)
  */
 void handleTimeout(void) {
@@ -1028,9 +1097,16 @@ void handleTimeout(void) {
       }
     #endif
 
-    // In case of timeout bring the system to a Safe State
+    #ifdef BALL_PIT_USART
+    if (brakeOnSerialLoss()) {
+      // Both wheels stay in their existing speed mode, including if the UART reconnects.
+      ballPitHardStop = true;
+      input1[inIdx].cmd = 0;
+      input2[inIdx].cmd = 0;
+    } else
+    #endif
     if (timeoutFlgADC || timeoutFlgSerial || timeoutFlgGen) {
-      ctrlModReq  = OPEN_MODE;                                          // Request OPEN_MODE. This will bring the motor power to 0 in a controlled way
+      ctrlModReq = OPEN_MODE;
       input1[inIdx].cmd  = 0;
       input2[inIdx].cmd  = 0;
     } else {
@@ -1261,6 +1337,16 @@ void usart_process_debug(uint8_t *userCommand, uint32_t len)
 
 #endif // SERIAL_DEBUG
 
+#if defined(BALL_PIT_USART) && defined(BALL_PIT_RAMP_TRACE)
+// Read over SWD to time drive withdrawal from the last command the board accepted.
+static volatile struct {
+  uint32_t tick;
+  int16_t steer, speed;
+  uint16_t header;
+} accepted_frames[128];
+static volatile uint32_t accepted_count;
+#endif
+
 /*
  * Process command Rx data
  * - if the command_in data is valid (correct START_FRAME and checksum) copy the command_in to command_out
@@ -1292,10 +1378,27 @@ void usart_process_command(SerialCommand *command_in, SerialCommand *command_out
     }
   #else
   uint16_t checksum;
+  #ifdef BALL_PIT_USART
+  bool hard = command_in->start == BALL_PIT_HARD_STOP_FRAME && command_in->steer == 0 && command_in->speed == 0;
+  if (command_in->steer < -1000 || command_in->steer > 1000 || command_in->speed < -1000 || command_in->speed > 1000) return;
+  if (hard || command_in->start == SERIAL_START_FRAME) {
+  #else
   if (command_in->start == SERIAL_START_FRAME) {
+  #endif
     checksum = (uint16_t)(command_in->start ^ command_in->steer ^ command_in->speed);
     if (command_in->checksum == checksum) {
       *command_out = *command_in;
+      #ifdef BALL_PIT_USART
+      if (hard) hardStopPending = true;
+      #endif
+      #if defined(BALL_PIT_USART) && defined(BALL_PIT_RAMP_TRACE)
+      unsigned slot = accepted_count % (sizeof accepted_frames / sizeof accepted_frames[0]);
+      accepted_frames[slot].tick = HAL_GetTick();
+      accepted_frames[slot].steer = command_out->steer;
+      accepted_frames[slot].speed = command_out->speed;
+      accepted_frames[slot].header = command_out->start;
+      ++accepted_count;
+      #endif
       if (usart_idx == 2) {             // Sideboard USART2
         #ifdef CONTROL_SERIAL_USART2
         timeoutFlgSerial_L = 0;         // Clear timeout flag
@@ -1532,7 +1635,7 @@ void saveConfig() {
       HAL_FLASH_Lock();
     }
   #endif
-  #if !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER)
+  #if !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER) && !defined(BALL_PIT_USART)
     if (inp_cal_valid || cur_spd_valid) {
       #if defined(DEBUG_SERIAL_USART2) || defined(DEBUG_SERIAL_USART3)
         printf("Saving configuration to EEprom\r\n");
@@ -1576,7 +1679,8 @@ void poweroff(void) {
 
 
 void poweroffPressCheck(void) {
-  #if !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER)
+  // The ball-pit profile uses the shutdown-only branch, keeping its speed scales fixed.
+  #if !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER) && !defined(BALL_PIT_USART)
     if(HAL_GPIO_ReadPin(BUTTON_PORT, BUTTON_PIN)) {
       uint16_t cnt_press = 0;
       while(HAL_GPIO_ReadPin(BUTTON_PORT, BUTTON_PIN)) {
