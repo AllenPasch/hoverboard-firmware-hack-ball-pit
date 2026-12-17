@@ -851,17 +851,15 @@ void calcInputCmd(InputStruct *in, int16_t out_min, int16_t out_max) {
 }
 
 #ifdef BALL_PIT_USART
-static volatile bool hardStopPending;  // A later DMA frame must not erase a short stop pulse.
-bool ballPitHardStop;
+static volatile unsigned pendingStop;
+unsigned ballPitStop;
+bool ballPitMotionPending;
 
 static void readBallPitFrame(const volatile SerialCommand *frame) {
-  uint32_t mask = __get_PRIMASK();
-  __disable_irq();
-  ballPitHardStop = hardStopPending || frame->start == BALL_PIT_HARD_STOP_FRAME;
-  hardStopPending = false;
   input1[inIdx].raw = frame->steer;
   input2[inIdx].raw = frame->speed;
-  __set_PRIMASK(mask);
+  ballPitStop = pendingStop;
+  pendingStop = PIT_ROLL;
 }
 #endif
 
@@ -999,7 +997,7 @@ static bool brakeOnSerialLoss(void) {
         // A pivot can have zero average speed, and individual Hall estimates can briefly read zero.
         state = SETTLING;
         stillSince = now;
-    } else if (now - stillSince >= BALL_PIT_STOP_SETTLE_MS) {
+    } else if (now - stillSince >= BALL_PIT_STOP_SETTLE_MS && wheel_complete(&wheel_limits)) {
         state = IDLE;
     }
     return state != IDLE;
@@ -1010,6 +1008,12 @@ static bool brakeOnSerialLoss(void) {
  * Function to handle the ADC, UART and General timeout (Nunchuk, PPM, PWM)
  */
 void handleTimeout(void) {
+    #ifdef BALL_PIT_USART
+    // Capture the same frame whose arrival reset the serial counter.
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    readInputRaw();
+    #endif
     #ifdef CONTROL_ADC
     if (inIdx == CONTROL_ADC) {
       // If input1 or Input2 is either below MIN - Threshold or above MAX + Threshold, ADC protection timeout
@@ -1098,9 +1102,13 @@ void handleTimeout(void) {
     #endif
 
     #ifdef BALL_PIT_USART
+    __set_PRIMASK(mask);
+    calcInputCmd(&input1[inIdx], INPUT_MIN, INPUT_MAX);
+    calcInputCmd(&input2[inIdx], INPUT_MIN, INPUT_MAX);
+    ballPitMotionPending = !timeoutFlgSerial && (input1[inIdx].cmd || input2[inIdx].cmd);
     if (brakeOnSerialLoss()) {
       // Both wheels stay in their existing speed mode, including if the UART reconnects.
-      ballPitHardStop = true;
+      ballPitStop = PIT_MAX;
       input1[inIdx].cmd = 0;
       input2[inIdx].cmd = 0;
     } else
@@ -1127,6 +1135,7 @@ void handleTimeout(void) {
  * - MIN/MAX limitations and deadband
  */
 void readCommand(void) {
+    #ifndef BALL_PIT_USART
     readInputRaw();
 
     #if !defined(VARIANT_HOVERBOARD) && !defined(VARIANT_TRANSPOTTER)
@@ -1138,6 +1147,7 @@ void readCommand(void) {
       #endif
     #endif
 
+    #endif
     handleTimeout();
 
     #ifdef VARIANT_HOVERCAR
@@ -1379,9 +1389,10 @@ void usart_process_command(SerialCommand *command_in, SerialCommand *command_out
   #else
   uint16_t checksum;
   #ifdef BALL_PIT_USART
-  bool hard = command_in->start == BALL_PIT_HARD_STOP_FRAME && command_in->steer == 0 && command_in->speed == 0;
+  unsigned stop = pit_stop(command_in->start);
+  if (stop && (command_in->steer || command_in->speed)) return;
   if (command_in->steer < -1000 || command_in->steer > 1000 || command_in->speed < -1000 || command_in->speed > 1000) return;
-  if (hard || command_in->start == SERIAL_START_FRAME) {
+  if (stop || command_in->start == SERIAL_START_FRAME) {
   #else
   if (command_in->start == SERIAL_START_FRAME) {
   #endif
@@ -1389,7 +1400,7 @@ void usart_process_command(SerialCommand *command_in, SerialCommand *command_out
     if (command_in->checksum == checksum) {
       *command_out = *command_in;
       #ifdef BALL_PIT_USART
-      if (hard) hardStopPending = true;
+      if (stop > pendingStop) pendingStop = stop;
       #endif
       #if defined(BALL_PIT_USART) && defined(BALL_PIT_RAMP_TRACE)
       unsigned slot = accepted_count % (sizeof accepted_frames / sizeof accepted_frames[0]);

@@ -180,7 +180,7 @@ static uint16_t rate = RATE; // Adjustable rate to support multiple drive modes 
 #ifdef BALL_PIT_USART
   extern uint8_t ctrlModReq;
   extern DW rtDW_Left, rtDW_Right;
-  static WheelLimits wheel_limits;
+  WheelLimits wheel_limits;
   #ifdef BALL_PIT_RAMP_TRACE
     // Travel-direction requests in sixteenths of an RPM and final signed FOC input commands.
     static volatile struct {
@@ -282,7 +282,13 @@ int main(void) {
   #endif
 
   while(1) {
+    #ifdef BALL_PIT_USART
+    uint32_t start = buzzerTimer;
+    if (start - buzzerTimer_prev >= PWM_FREQ * WHEEL_TICK_MS / 1000) {
+      buzzerTimer_prev = start;
+    #else
     if (buzzerTimer - buzzerTimer_prev > 16*DELAY_IN_MAIN_LOOP) {   // 1 ms = 16 ticks buzzerTimer
+    #endif
 
     readCommand();                        // Read Command: input1[inIdx].cmd, input2[inIdx].cmd
     calcAvgSpeed();                       // Calculate average measured speed: speedAvg, speedAvgAbs
@@ -353,10 +359,12 @@ int main(void) {
       #endif
 
       #ifdef BALL_PIT_USART
+        #ifdef BALL_PIT_RAMP_TRACE
         uint32_t now_ms = HAL_GetTick();
+        #endif
         bool motors_enabled = enable && !rtY_Left.z_errCode && !rtY_Right.z_errCode;
-        wheel_limits_update(&wheel_limits, now_ms, motors_enabled && ctrlModReq == SPD_MODE,
-                            input1[inIdx].cmd, input2[inIdx].cmd, ballPitHardStop);
+        wheel_limits_update(&wheel_limits, motors_enabled && ctrlModReq == SPD_MODE,
+                            input1[inIdx].cmd, input2[inIdx].cmd, ballPitStop);
         #ifdef INVERT_L_DIRECTION
         const int left_sign = -1;
         #else
@@ -585,7 +593,12 @@ int main(void) {
         #ifdef BALL_PIT_USART
           if (timeoutFlgSerial && ctrlModReq == OPEN_MODE && enable && !rtY_Left.z_errCode && !rtY_Right.z_errCode &&
               rtDW_Left.z_ctrlMod == OPEN_MODE && rtDW_Right.z_ctrlMod == OPEN_MODE)
-            releaseFlag = BALL_PIT_FEEDBACK_RELEASED;
+            releaseFlag = PIT_RELEASED;
+          if (wheel_limits.driving && wheel_complete(&wheel_limits) && !ballPitMotionPending &&
+              rtDW_Left.z_ctrlMod == SPD_MODE && rtDW_Right.z_ctrlMod == SPD_MODE)
+            releaseFlag |= PIT_SETTLED;
+          if (wheel_slowing(&wheel_limits)) releaseFlag |= PIT_SLOWING;
+          releaseFlag |= pit_profile(BALL_PIT_TRACK_MM) << 8;
         #endif
         Feedback.start	        = (uint16_t)SERIAL_START_FRAME;
         Feedback.cmd1           = (int16_t)input1[inIdx].cmd;
@@ -693,7 +706,9 @@ int main(void) {
     // HAL_GPIO_TogglePin(LED_PORT, LED_PIN);                 // This is to measure the main() loop duration with an oscilloscope connected to LED_PIN
     // Update states
     inIdx_prev = inIdx;
+    #ifndef BALL_PIT_USART
     buzzerTimer_prev = buzzerTimer;
+    #endif
     main_loop_counter++;
     }
   }

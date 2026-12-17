@@ -13,26 +13,24 @@ static int foc(int command, int nmax) { return ((nmax * 32 / 125) * command * 16
 
 typedef struct {
   WheelLimits l;
-  uint32_t now;
   double prev[2], rate[2];
   int scale[2];
 } Rig;
 
 static Rig rig(int left, int right) {
-  Rig m = {.now = UINT32_MAX - 100, .scale = {left, right}};
+  Rig m = {.scale = {left, right}};
   assert(wheel_limits_init(&m.l, left, right));
-  wheel_limits_update(&m.l, m.now, true, 0, 0, false);
+  wheel_limits_update(&m.l, true, 0, 0, false);
   return m;
 }
 
 static void tick(Rig *m, int steer, int speed, bool hard) {
-  bool urgent = hard || m->l.ramp.hard_stop;
-  m->now += WHEEL_TICK_MS;
-  wheel_limits_update(&m->l, m->now, true, steer, speed, hard);
+  bool urgent = hard || m->l.ramp.committed;
+  wheel_limits_update(&m->l, true, steer, speed, hard ? PIT_MAX : 0);
   double left = m->l.output_rpm_x16[0] / 16.0, right = m->l.output_rpm_x16[1] / 16.0;
   assert(fabs(left - right) * 3.0 * 254 / BALL_PIT_TRACK_MM <= 3.8);
   for (int w = 0; w < 2; ++w) {
-    double rpm = m->l.ramp.sum[w] / (BRAKE_SAMPLES * 16000.0);
+    double rpm = (m->l.ramp.lead[w] - .5*m->l.ramp.step[w]) / (16.*PIT_SCALE);
     int rpm_x16 = m->l.output_rpm_x16[w];
     double kmh = rpm_x16 / 16.0 * metres_per_rpm * 3.6;
     assert(kmh >= -0.5 && kmh <= 2.5);
@@ -41,9 +39,10 @@ static void tick(Rig *m, int steer, int speed, bool hard) {
     assert(abs(command) <= 1000 && foc(command, m->scale[w]) == polarity * rpm_x16);
     assert(fabs(rpm_x16 / 16.0 - rpm) < 1 / 16.0 && (rpm_x16 || !command));
     assert(fabs(rpm) - fabs(m->prev[w]) <= 5 * dt + 1e-8);
-    double rate = (rpm - m->prev[w]) * metres_per_rpm / dt;
-    assert(fabs(rate) <= (urgent ? 0.60 : 0.40) + 1e-8);
-    assert(fabs(rate - m->rate[w]) / dt <= (urgent ? 0.75 : 0.50) + 1e-8);
+    double rate = m->l.ramp.step[w] * metres_per_rpm / (16.*PIT_SCALE*dt);
+    assert(fabs((rpm - m->prev[w]) * metres_per_rpm - (rate + m->rate[w]) * dt / 2) < 1e-10);
+    assert(fabs(rate) <= (urgent ? 0.60 : PIT_B90_DECEL) + 1e-8);
+    assert(fabs(rate - m->rate[w]) / dt <= (urgent ? 0.75 : PIT_B90_DECEL / .8) + 1e-8);
     m->prev[w] = rpm;
     m->rate[w] = rate;
   }
@@ -95,12 +94,12 @@ static void stopping_profile(bool hard) {
     elapsed += dt;
     peak = fmax(peak, -m.rate[0]);
     previous = current;
-    if (!m.l.ramp.sum[0]) break;
+    if (wheel_complete(&m.l)) break;
   }
-  assert(!m.l.ramp.sum[0] && !m.l.ramp.sum[1]);
-  assert(fabs(peak - (hard ? 0.60 : 0.40)) < 0.002);
-  assert(fabs(distance - (hard ? 0.68 : 0.88)) < 0.025);
-  assert(fabs(elapsed - (hard ? 1.96 : 2.54)) < 0.06);
+  assert(wheel_complete(&m.l));
+  assert(fabs(peak - (hard ? 0.60 : PIT_B90_DECEL)) < 0.002);
+  assert(fabs(distance - (hard ? 0.68 : 0.90)) < 0.025);
+  assert(fabs(elapsed - (hard ? 1.96 : 2.592)) < 0.06);
   printf("%s stop at full forward command: %.3f m, %.3f s, peak %.3f m/s²\n",
          hard ? "Hard" : "Normal", distance, elapsed, peak);
 }
@@ -130,24 +129,19 @@ static void sustained_acceleration(int speed) {
 static void timing_and_faults(void) {
   Rig m = rig(835, 835);
   hold(&m, 0, 1000, 2000);
-  WheelLimits on_time = m.l;
-  // Duplicate updates and a delayed control loop cannot earn extra command movement.
-  wheel_limits_update(&m.l, m.now + 4, true, 0, 1000, false);
-  assert(m.l.ramp.head == on_time.ramp.head);
-  wheel_limits_update(&m.l, m.now + 60000, true, 0, 1000, false);
-  wheel_limits_update(&on_time, m.now + 5, true, 0, 1000, false);
-  assert(on_time.last_step_ms == m.now + 5);
-  assert(m.l.ramp.sum[0] == on_time.ramp.sum[0]);
-  // Disable while braking bypasses both profiles. No filtered history on restart.
-  wheel_limits_update(&m.l, m.now + 60005, true, 0, 0, true);
-  wheel_limits_update(&m.l, m.now + 60006, false, 0, 1000, true);
-  assert(!m.l.driving && !m.l.output_rpm_x16[0] && !m.l.output_rpm_x16[1] && !m.l.ramp.sum[0]);
-  wheel_limits_update(&m.l, m.now + 90000, true, 0, 1000, false);
-  assert(!m.l.output_rpm_x16[0] && !m.l.ramp.hard_stop);
+  // The main timer owns scheduling. Every service call advances one tick.
+  int before = m.l.ramp.lead[0];
+  tick(&m, 0, 1000, false);
+  assert(m.l.ramp.lead[0] - before == 400000);
+  tick(&m, 0, 0, true);
+  wheel_limits_update(&m.l, false, 0, 1000, PIT_MAX);
+  assert(!m.l.driving && wheel_complete(&m.l));
+  wheel_limits_update(&m.l, true, 0, 0, 0);
+  assert(!m.l.output_rpm_x16[0] && !m.l.ramp.committed);
   for (int i = 0; i < 2; ++i) {
     WheelLimits bad;
     assert(!wheel_limits_init(&bad, i ? 836 : 3, 835));
-    wheel_limits_update(&bad, 0, true, 1000, 1000, false);
+    wheel_limits_update(&bad, true, 1000, 1000, false);
     assert(!bad.driving && !bad.output_rpm_x16[0]);
   }
 }
@@ -170,7 +164,41 @@ static void changing_targets(void) {
   assert(!m.l.output_rpm_x16[0] && !m.l.output_rpm_x16[1]);
 }
 
+static void b90(void) {
+  Rig m = rig(835,835);
+  hold(&m,0,1000,13000);
+  hold(&m,0,0,100);
+  assert(m.l.output_rpm_x16[0] == 829);
+}
+
+static void committed_brakes(void) {
+  Rig m=rig(835,835);
+  hold(&m,0,1000,13000);
+  for(unsigned level=1;level<=214;level++) {
+    WheelLimits a=m.l,b=m.l;
+    unsigned header=level==214?0xabce:0xac00+level-1;
+    assert(pit_stop(header)==level && pit_header(level)==header);
+    int travel=0;
+    for(int tick=0;!wheel_complete(&a);tick++) {
+      assert(tick<600);
+      travel+=a.output_rpm_x16[0];
+      // A single accepted request is enough. An unchanged, weaker or
+      // interrupted stream must give the same targets on every tick.
+      wheel_limits_update(&a,true,0,0,level);
+      wheel_limits_update(&b,true,0,1000,tick==0?level:tick%3==0?PIT_B90:0);
+      assert(a.output_rpm_x16[0]==b.output_rpm_x16[0] && a.output_rpm_x16[1]==b.output_rpm_x16[1]);
+      assert(a.ramp.lead[0]==b.ramp.lead[0] && a.ramp.step[0]==b.ramp.step[0]);
+    }
+    double v=52*metres_per_rpm;
+    double decel=level==214?.60:(2.5/3.6)/(1.8/(2.5/3.6)-.8)+(level-1)*.001;
+    assert(fabs(travel*metres_per_rpm*dt/16 - v*(v/decel+.8)/2)<.004);
+  }
+  assert(!pit_stop(0xabcf) && !pit_stop(0xacd5));
+}
+
 int main(void) {
+  committed_brakes();
+  b90();
   sustained_acceleration(1000);
   sustained_acceleration(-500);
   limits_and_transitions();

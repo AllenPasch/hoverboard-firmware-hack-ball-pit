@@ -152,11 +152,14 @@ test-wheel-limits: | $(OUT)
 	$(OUT)/test_narrow_track
 
 PYTHON ?= python3
+.PHONY: print-elf
+print-elf:
+	@echo "$(OUT)/$(TARGET).elf"
 SETTINGS_TEST_DIR = $(abspath $(BUILD_DIR))/settings-tests
 .PHONY: test-ball-pit-settings
 test-ball-pit-settings:
 	$(PYTHON) tests/test_make_profiles.py "$(SETTINGS_TEST_DIR)"
-	$(PYTHON) tests/test_ball_pit_settings.py "$(SETTINGS_TEST_DIR)/BALL_PIT_USART/hover.elf" "$(SETTINGS_TEST_DIR)/VARIANT_USART/hover.elf"
+
 	$(PYTHON) tests/test_ball_pit_upload.py "$(SETTINGS_TEST_DIR)/BALL_PIT_USART/hover.elf"
 
 

@@ -3,11 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-// The controller accepts sixteenths of an RPM. Retain three decimal places below that
-// resolution while shaping the trajectory so small jerk steps accumulate at low speeds.
-enum { RAMP_UNITS_PER_COUNT = 1000, UNITS_PER_RPM = 16 * RAMP_UNITS_PER_COUNT, FULL = 1000, REMOTE_REVERSE = 500 };
+enum { FULL = 1000, REMOTE_REVERSE = 500 };
 _Static_assert(BALL_PIT_TRACK_MM > 0 && BALL_PIT_TRACK_MM <= 65535, "invalid drive track");
-_Static_assert(BRAKE_SAMPLES * WHEEL_TICK_MS == BRAKE_RISE_MS, "non-integral braking window");
 
 static int min_int(int a, int b) { return a < b ? a : b; }
 static int clamp(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi : x; }
@@ -43,60 +40,65 @@ static void mix_targets(WheelLimits *l, int steer, int speed) {
   l->request_rpm_x16[1] = straight - yaw;
 }
 
-void wheel_limits_update(WheelLimits *l, uint32_t now, bool drive,
-                         int16_t steer, int16_t speed, bool hard_stop) {
-  if (!drive || !l->forward_rpm_x16) {
-    if (l->driving) memset(&l->ramp, 0, sizeof l->ramp);
-    l->driving = false;
+bool wheel_complete(const WheelLimits *l) {
+  return !l->ramp.lead[0] && !l->ramp.lead[1] && !l->ramp.step[0] && !l->ramp.step[1] &&
+         !l->output_rpm_x16[0] && !l->output_rpm_x16[1];
+}
+
+// Extra velocity before this acceleration can return to zero at maximum jerk.
+static int taper(int step, int jerk) {
+  int n = abs(step) / jerk;
+  int tail = n * abs(step) - jerk * n * (n + 1) / 2;
+  return step < 0 ? -tail : tail;
+}
+
+// Largest next step that can taper to zero by the target. Invert the
+// triangular sum in taper(), using integers to finish exactly at rest.
+static int reachable(int gap, int limit, int jerk) {
+  if (gap >= limit + taper(limit, jerk)) return limit;
+  int n = 0;
+  while (gap >= (n + 1) * jerk) gap -= ++n * jerk;
+  return n * jerk + gap / (n + 1);
+}
+
+void wheel_limits_update(WheelLimits *l, bool drive, int16_t steer, int16_t speed, unsigned stop) {
+  WheelRamp *r = &l->ramp;
+  l->driving = drive && l->forward_rpm_x16;
+  if (!l->driving) {
+    *r = (WheelRamp){0};
     l->request_rpm_x16[0] = l->request_rpm_x16[1] = l->output_rpm_x16[0] = l->output_rpm_x16[1] = 0;
     return;
   }
-  WheelRamp *r = &l->ramp;
-  if (hard_stop) r->hard_stop = true;
+  if (stop > r->committed) r->committed = stop;
   mix_targets(l, steer, speed);
-  // Bring both wheels to rest before reversing an occupied wheel's direction.
-  if (r->hard_stop || (int64_t)l->request_rpm_x16[0] * r->sum[0] < 0 ||
-                      (int64_t)l->request_rpm_x16[1] * r->sum[1] < 0)
-    l->request_rpm_x16[0] = l->request_rpm_x16[1] = 0;
-  if (!l->driving) {
-    l->driving = true;
-    l->last_step_ms = now;
-    return;
-  }
-  if (now - l->last_step_ms < WHEEL_TICK_MS) return;
-  l->last_step_ms = now;  // A missed tick cannot buy a larger jump.
+  for (int w = 0; w < 2; ++w)
+    if ((int64_t)l->request_rpm_x16[w] * (2*r->lead[w]-r->step[w]) < 0) r->reversing = true;
+  if (r->committed || r->reversing) l->request_rpm_x16[0] = l->request_rpm_x16[1] = 0;
 
-  const int accel = BALL_PIT_ACCEL_RPM_S * UNITS_PER_RPM * WHEEL_TICK_MS / 1000;
-  const int normal = (int)(BALL_PIT_NORMAL_DECEL / WHEEL_MPS_PER_RPM * UNITS_PER_RPM * WHEEL_TICK_MS / 1000);
-  const int hard = (int)(BALL_PIT_HARD_DECEL / WHEEL_MPS_PER_RPM * UNITS_PER_RPM * WHEEL_TICK_MS / 1000);
-  int brake = r->hard_stop ? hard : normal;
-  unsigned previous = (r->head + BRAKE_SAMPLES - 1) % BRAKE_SAMPLES;
-  int delta[2], numerator = 1, denominator = 1;
-  for (unsigned w = 0; w < 2; ++w) {
-    int raw = r->history[previous][w];
-    delta[w] = l->request_rpm_x16[w] * RAMP_UNITS_PER_COUNT - raw;
-    if (!delta[w]) continue;
-    int direction = delta[w] > 0 ? 1 : -1;
-    int budget = direction * raw < 0 ? brake : accel;
-    // The change in slope of a moving average is (new step - departing step) / N.
-    // Bound that difference even across throttle changes and a normal-to-hard escalation.
-    int old_step = r->history[r->head][w] - r->retired[w];
-    budget = clamp(brake + direction * old_step, 0, budget);
-    // One fraction for the pair keeps every intermediate point inside the yaw envelope.
-    if ((int64_t)budget * denominator < (int64_t)numerator * abs(delta[w])) {
-      numerator = budget;
-      denominator = abs(delta[w]);
-    }
+  const int accel = PIT_ACCEL_STEP;
+  const int brake = wheel_brake_step(r->committed);
+  const int jerk = brake / PIT_RISE_TICKS;
+  int next[2], unwind[2], end[2];
+  for (int w = 0; w < 2; ++w) {
+    int delta = l->request_rpm_x16[w] * PIT_SCALE - r->lead[w];
+    int limit = (int64_t)delta * r->lead[w] < 0 ? brake : accel;
+    int wanted = reachable(abs(delta), limit, jerk);
+    int lo = r->step[w] - jerk, hi = r->step[w] + jerk;
+    next[w] = clamp(delta < 0 ? -wanted : wanted, lo, hi);
+    unwind[w] = clamp(0, lo, hi);
+    end[w] = r->lead[w] + next[w] + taper(next[w], jerk);
   }
-  for (unsigned w = 0; w < 2; ++w) {
-    int next = r->history[previous][w] + (int64_t)delta[w] * numerator / denominator;
-    r->retired[w] = r->history[r->head][w];
-    r->history[r->head][w] = next;
-    r->sum[w] += next - r->retired[w];
-    l->output_rpm_x16[w] = r->sum[w] / (BRAKE_SAMPLES * RAMP_UNITS_PER_COUNT);
+  // With mixed direct input, reserve room for BOTH slopes to unwind.
+  // The difference is monotone during that unwind, including when one ends first.
+  if (abs(end[0] - end[1]) > 2 * l->pivot_rpm_x16 * PIT_SCALE) {
+    next[0] = unwind[0];
+    next[1] = unwind[1];
   }
-  r->head = (r->head + 1) % BRAKE_SAMPLES;
-  // Keep the hard envelope through the final change of slope back to standstill.
-  if (!r->sum[0] && !r->sum[1] && !r->retired[0] && !r->retired[1] && !hard_stop)
-    r->hard_stop = false;
+  for (int w = 0; w < 2; ++w) {
+    r->step[w] = next[w];
+    r->lead[w] += next[w];
+    // Trapezoidal integration. Truncate only the target sent to the FOC.
+    l->output_rpm_x16[w] = (2*r->lead[w]-next[w]) / (2 * PIT_SCALE);
+  }
+  if (wheel_complete(l)) *r = (WheelRamp){0};
 }

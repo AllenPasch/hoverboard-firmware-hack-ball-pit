@@ -161,9 +161,6 @@
 #ifdef BALL_PIT_USART
   #include "ball_pit_wheel_limits.h"
   #define BALL_PIT_STOP_SETTLE_MS 500U   // Both wheel targets and Hall RPM must stay zero before releasing a link-loss brake.
-  // UART Feedback.cmdLed carries sideboard LED commands in its low byte.
-  // Bit 15 confirms that both motor controllers released speed control after a serial timeout.
-  #define BALL_PIT_FEEDBACK_RELEASED 0x8000U
   #define CTRL_MOD_REQ  SPD_MODE
 #else
   #define CTRL_MOD_REQ  VLT_MODE        // [-] Control mode request: OPEN_MODE, VLT_MODE (default), SPD_MODE, TRQ_MODE. SPD_MODE and TRQ_MODE require FOC.
