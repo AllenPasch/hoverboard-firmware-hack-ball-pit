@@ -28,6 +28,13 @@ def check(root):
             else:
                 assert upload == f'tools/upload_ball_pit.py {root / profile}/hover.elf', upload
 
+        narrow = 'EXTRA_CFLAGS=-DBALL_PIT_TRACK_MM=600'
+        make('BALL_PIT_USART', '-s', narrow, 'all')
+        images = [make(profile, '-s', *flags, 'print-elf').strip() for profile, *flags in
+                  [('BALL_PIT_USART',), ('VARIANT_USART',), ('BALL_PIT_USART', narrow)]]
+        assert len(set(images)) == 3
+        subprocess.run([sys.executable, 'tests/test_ball_pit_settings.py', *images], check=True)
+
         no_symbols = Path(tools) / 'unknown-nm'
         no_symbols.write_text('#!/bin/sh\nexit 0\n')
         no_symbols.chmod(0o755)

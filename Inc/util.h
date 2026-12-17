@@ -91,8 +91,10 @@ void cruiseControl(uint8_t button);
 int  checkInputType(int16_t min, int16_t mid, int16_t max);
 
 #ifdef BALL_PIT_USART
-#define BALL_PIT_HARD_STOP_FRAME 0xABCEu
-extern bool ballPitHardStop;
+#include "ball_pit_wheel_limits.h"
+extern unsigned ballPitStop;
+extern bool ballPitMotionPending;
+extern WheelLimits wheel_limits;
 #endif
 
 // Input Functions

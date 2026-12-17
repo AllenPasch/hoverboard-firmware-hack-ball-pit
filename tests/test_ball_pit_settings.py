@@ -22,7 +22,9 @@ class Image:
     def __init__(self, path):
         with open(path, 'rb') as f:
             elf = ELFFile(f)
-            self.symbols = {s.name: s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}
+            symbols = elf.get_section_by_name('.symtab')
+            self.symbols = {s.name: s['st_value'] for s in symbols.iter_symbols()}
+            self.rx_size = symbols.get_symbol_by_name('rx_buffer_L')[0]['st_size']
             self.segments = [(s['p_vaddr'], s.data()) for s in elf.iter_segments()
                              if s['p_type'] == 'PT_LOAD' and s['p_filesz']]
             assert all(s['p_paddr'] + s['p_filesz'] <= FLASH + PAGE0 for s in elf.iter_segments()
@@ -30,7 +32,7 @@ class Image:
             dwarf = elf.get_dwarf_info()
             self.offsets = {}
             for variable, members in ((b'rtP_Right', ('i_max', 'n_max')), (b'rtY_Right', ('n_mot', 'z_errCode')),
-                                      (b'rtDW_Right', ('z_ctrlMod',)), (b'huart2', ('hdmatx',))):
+                                      (b'rtDW_Right', ('z_ctrlMod',)), (b'huart2', ('hdmatx', 'hdmarx'))):
                 var = next(d for cu in dwarf.iter_CUs() for d in cu.iter_DIEs()
                            if d.tag == 'DW_TAG_variable' and d.attributes.get('DW_AT_name')
                            and d.attributes['DW_AT_name'].value == variable)
@@ -96,7 +98,42 @@ class Image:
         assert completed[HEADER1:HEADER1+2] == bytes(2) and completed[PAGE0:PAGE0+PAGE] == BLANK[:PAGE]
         return interrupted, completed
 
-    def boot(self, data, expected=DEFAULTS, motion=False):
+    def brake_during_feedback(self, cpu, call):
+        # Feed the actual USART2 interrupt handler using the F103 status and DMA registers.
+        sym = self.symbols
+        uart, dma = 0x40004400, 0x4002006c  # USART2, DMA1 channel 6
+        idle, tx_done = 1 << 4, 1 << 6  # Same bit positions in SR and CR1.
+        cpu.mem_write(sym['huart2'], struct.pack('<I', uart))
+        cpu.mem_write(sym['huart2'] + self.offsets['hdmarx'], struct.pack('<I', sym['hdma_usart2_rx']))
+        cpu.mem_write(sym['hdma_usart2_rx'], struct.pack('<I', dma))
+
+        def interrupt(status, received):
+            cpu.mem_write(dma + 4, struct.pack('<I', self.rx_size - received % self.rx_size))  # CNDTR
+            cpu.mem_write(uart, struct.pack('<I', status))
+            cpu.mem_write(uart + 12, struct.pack('<I', idle | (status & tx_done)))
+            call('USART2_IRQHandler')
+            assert not cpu.mem_read(uart + 12, 1)[0] & tx_done  # HAL still serviced TX.
+
+        pos = 0
+        for header in (0xabcd, 0xabce):
+            stop = struct.pack('<HhhH', header, 0, 0, header)
+            # TX completes after any byte before idle, or simultaneously with idle.
+            for split in (*range(1, len(stop) + 1), None):
+                cpu.mem_write(sym['timeoutCntSerial_L'], struct.pack('<H', 77))
+                cpu.mem_write(sym['rx_buffer_L'] + pos, stop[:split])
+                if split is not None:
+                    interrupt(tx_done, pos + split)
+                    assert cpu.mem_read(sym['timeoutCntSerial_L'], 2) == struct.pack('<H', 77)
+                    if split < len(stop):
+                        cpu.mem_write(sym['rx_buffer_L'] + pos + split, stop[split:])
+                pos = (pos + len(stop)) % self.rx_size
+                interrupt(idle | tx_done if split is None else idle, pos)
+                assert cpu.mem_read(sym['timeoutCntSerial_L'], 2) == bytes(2), (hex(header), split)
+                assert cpu.mem_read(sym['commandL'], 8) == stop
+                call('readCommand')
+                assert cpu.mem_read(sym['ballPitStop'], 1)[0] == (214 if header == 0xabce else 0)
+
+    def boot(self, data, expected=DEFAULTS, motion=False, profile=1):
         cpu = self.cpu(data)
         sym = self.symbols
         # Substitute only peripheral setup, pin reads, UART DMA startup, sound and delays.
@@ -129,6 +166,22 @@ class Image:
             call('usart_process_command', RAM + 0xa000, sym['commandL'], 2)
         def signed_pair(var):
             return struct.unpack('<hh', cpu.mem_read(sym[var], 4))
+        if motion:
+            # Exercise the actual 16 kHz foreground gate, including rollover.
+            gate = sym['buzzerTimer_prev']
+            counter = sym['buzzerTimer']
+            before = cpu.context_save()
+            initial = bytes(cpu.mem_read(RAM, 48 * 1024))
+            for last, elapsed in ((0,79),(0,80),(0,81),(0,175),(0xffffffef,79),(0xffffffef,80)):
+                start = (last+elapsed) & 0xffffffff
+                cpu.mem_write(gate,struct.pack('<I',last))
+                cpu.mem_write(counter,struct.pack('<I',start))
+                cpu.emu_start(sym['main'] | 1, sym['readCommand'] & ~1, count=250000)
+                hit = cpu.reg_read(UC_ARM_REG_PC) == sym['readCommand'] & ~1
+                assert hit == (elapsed >= 80), (last,elapsed,hit)
+                assert struct.unpack('<I',cpu.mem_read(gate,4))[0] == (start if hit else last)
+                cpu.context_restore(before)
+                cpu.mem_write(RAM,initial)
         run(sym['main'], sym['readCommand'])
         dispatch = cpu.context_save()
         if motion:  # power-up without a valid frame cannot energize either drive
@@ -138,8 +191,7 @@ class Image:
         command(0, 0)
         run(sym['readCommand'], sym['wheel_limits_update'])
         assert cpu.mem_read(sym['enable'], 1)[0]
-        assert cpu.reg_read(REGS[2])
-        assert cpu.reg_read(REGS[3]) == 0 and struct.unpack('<i', cpu.mem_read(cpu.reg_read(UC_ARM_REG_SP), 4))[0] == 0
+        assert cpu.reg_read(REGS[1]) and cpu.reg_read(REGS[2]) == cpu.reg_read(REGS[3]) == 0
         for motor in ('rtP_Left', 'rtP_Right'):
             actual = tuple(struct.unpack('<h', cpu.mem_read(sym[motor] + self.offsets[f], 2))[0]
                            for f in ('i_max', 'n_max'))
@@ -153,25 +205,35 @@ class Image:
         command(0, 0)
         call('readCommand')
         for steer, speed, header, corrupt in ((1, 0, 0xabce, False), (0, 0, 0xabce, True),
-                                              (0, 0, 0xabcf, False), (0, -1001, 0xabcd, False)):
+                                              (0, 0, 0xabcf, False), (0, 0, 0xabff, False), (0, 0, 0xacd5, False),
+                                              (0, 1, 0xac00, False), (0, 0, 0xac64, True), (0, -1001, 0xabcd, False)):
             before = bytes(cpu.mem_read(sym['commandL'], 8))
             cpu.mem_write(sym['timeoutCntSerial_L'], struct.pack('<H', 77))
             command(steer, speed, header, corrupt)
             assert bytes(cpu.mem_read(sym['commandL'], 8)) == before
             assert struct.unpack('<H', cpu.mem_read(sym['timeoutCntSerial_L'], 2))[0] == 77
+        for header, expected_bytes, strength in ((0xac00, '00ac0000000000ac', 1),
+                                                 (0xac64, '64ac0000000064ac', 101),
+                                                 (0xabce, 'ceab00000000ceab', 214)):
+            command(0, 0, header)
+            assert bytes(cpu.mem_read(sym['commandL'], 8)) == bytes.fromhex(expected_bytes)
+            command(0, 0)
+            call('readCommand')
+            assert cpu.mem_read(sym['ballPitStop'], 1)[0] == strength
         command(0, 0, 0xabce)
         assert bytes(cpu.mem_read(sym['commandL'], 8)) == bytes.fromhex('ce ab 00 00 00 00 ce ab')
         command(0, 1000)  # two ISR deliveries before the foreground gets its turn
         call('readCommand')
-        assert cpu.mem_read(sym['ballPitHardStop'], 1)[0] == 1
+        assert cpu.mem_read(sym['ballPitStop'], 1)[0] == 214
         call('readCommand')
-        assert cpu.mem_read(sym['ballPitHardStop'], 1)[0] == 0
+        assert cpu.mem_read(sym['ballPitStop'], 1)[0] == 0
+        if motion:
+            self.brake_during_feedback(cpu, call)
         cpu.context_restore(dispatch)
         command(0, 1000)
         run(sym['readCommand'], sym['wheel_limits_update'])
         assert cpu.mem_read(sym['enable'], 1)[0]
-        assert cpu.reg_read(REGS[3]) == 0
-        assert struct.unpack('<i', cpu.mem_read(cpu.reg_read(UC_ARM_REG_SP), 4))[0] == 1000
+        assert cpu.reg_read(REGS[2]) == 0 and cpu.reg_read(REGS[3]) == 1000
 
         if motion:
             # Feed real frames, run the real foreground loop down to the two PWM variables,
@@ -188,18 +250,18 @@ class Image:
                 run(sym['readCommand'], sym['sideboardLeds'])
                 left, right = (struct.unpack('<i', cpu.mem_read(sym[v], 4))[0] for v in ('pwml', 'pwmr'))
                 return (left * gain >> 8, -(right * gain >> 8))
-            def drive_for(steer, speed, duration_ms):
+            def drive_for(steer, speed, duration_ms, interval_ms=20):
                 for ms in range(0, duration_ms, 5):
-                    wheels = cycle(steer if ms % 20 == 0 else None, speed)  # UART sender runs at 50 Hz
+                    wheels = cycle(steer if ms % interval_ms == 0 else None, speed)
                 return wheels
 
             assert drive_for(0, 1000, 13000) == (832, 832)
             assert drive_for(0, -500, 9500) == (-167, -167)  # full reverse from the ESP32
             assert drive_for(0, -250, 4000) == (-83, -83)
             wheels = drive_for(1000, 0, 5000)
-            assert wheels[0] == -wheels[1] and 0 < wheels[0] <= 39, wheels
+            assert wheels[0] == -wheels[1] and wheels[0] == (39 if profile == 1 else 23), wheels
             for header, bounds_ms in ((0xabcd, (2425, 2600)), (0xabce, (1875, 2025))):
-                assert drive_for(0, 1000, 14500) == (832, 832)
+                assert drive_for(0, 1000, 14500, interval_ms=5) == (832, 832)  # Pi sender
                 for ms in range(5, 3500, 5):
                     wheels = cycle(0, 0, header)
                     if wheels == (0, 0):
@@ -209,12 +271,16 @@ class Image:
             def mode():
                 return cpu.mem_read(sym['ctrlModReq'], 1)[0]
 
-            def release_reported(left_mode, right_mode):
-                # Sample the actual outgoing UART frame. The simulated PWM interrupts supply each motor's mode.
+            def snapshot():
                 probe = self.cpu(BLANK)
                 for reg in (*range(UC_ARM_REG_R0, UC_ARM_REG_R12 + 1), UC_ARM_REG_SP, UC_ARM_REG_LR):
                     probe.reg_write(reg, cpu.reg_read(reg))
                 probe.mem_write(RAM, bytes(cpu.mem_read(RAM, 48 * 1024)))
+                return probe
+
+            def flags(left_mode, right_mode):
+                # Sample the actual outgoing UART frame. The simulated PWM interrupts supply each motor's mode.
+                probe = snapshot()
                 for side, actual_mode in (('Left', left_mode), ('Right', right_mode)):
                     probe.mem_write(sym['rtDW_' + side] + self.offsets['z_ctrlMod'], bytes([actual_mode]))
                 probe.mem_write(sym['huart2'] + self.offsets['hdmatx'], struct.pack('<I', RAM + 0xa800))
@@ -228,7 +294,43 @@ class Image:
                 for word in words:
                     checksum ^= word
                 assert words[0] == 0xabcd and checksum == 0
-                return bool(words[7] & 0x8000)
+                return words[7]
+
+            def release_reported(left_mode, right_mode):
+                return bool(flags(left_mode, right_mode) & 0x8000)
+
+            assert flags(2, 2) & 0x1f00 == profile << 8
+            drive_for(0, 1000, 13000)
+            assert not flags(2, 2) & 0x2000
+            drive_for(0, 700, 250)
+            assert flags(2, 2) & 0x2000
+            cycle(0, 1000)
+            assert not flags(2, 2) & 0x2000
+            drive_for(0, 0, 3100)
+            for _ in range(120):
+                cycle(0, 0)
+            assert flags(2, 2) & 0x4000
+            cycle(0, 1)
+            assert not flags(2, 2) & 0x4000
+            cycle(0, 0)
+            assert flags(2, 2) & 0x4000
+
+            # Continue the real main loop from a neutral cycle with no
+            # feedback DMA due. Shutdown must only occur beyond equality.
+            boundary = 8 * 60 * 1000 // (5 + 1)
+            for before in (boundary - 1, boundary):
+                idle = snapshot()
+                idle.mem_write(sym['inactivity_timeout_counter'], struct.pack('<I', before))
+                idle.mem_write(sym['main_loop_counter'], struct.pack('<I', 1))
+                idle.mem_write(sym['batVoltage'], struct.pack('<h', 3000))
+                idle.mem_write(sym['HAL_GPIO_ReadPin'] & ~1, b'\x00\x20\x70\x47')
+                shutdown = sym['poweroff'] & ~1
+                idle.emu_start(sym['sideboardLeds'] | 1, shutdown, count=20000)
+                after, = struct.unpack('<I', idle.mem_read(sym['inactivity_timeout_counter'], 4))
+                assert after == before + 1, (before, after)
+                assert (idle.reg_read(UC_ARM_REG_PC) == shutdown) == (after > boundary)
+                if after == boundary:
+                    assert struct.unpack('<I', idle.mem_read(sym['main_loop_counter'], 4))[0] == 2
 
             def measured(left, right):
                 for side, rpm in (('Left', left), ('Right', right)):
@@ -244,7 +346,7 @@ class Image:
                 assert not cpu.mem_read(sym['timeoutFlgSerial'], 1)[0]
                 at_timeout = cycle()  # 161st service, 805 ms since the last frame
                 assert cpu.mem_read(sym['timeoutFlgSerial'], 1)[0]
-                assert mode() == 2 and cpu.mem_read(sym['ballPitHardStop'], 1)[0], 'timeout must brake in speed mode'
+                assert mode() == 2 and cpu.mem_read(sym['ballPitStop'], 1)[0], 'timeout must brake in speed mode'
                 assert signed_pair('input1')[1] == signed_pair('input2')[1] == 0
                 return start, at_timeout
 
@@ -310,7 +412,7 @@ class Image:
                     assert mode() == 2 and wheels[0] == wheels[1], (hex(header), n * 5, mode(), wheels)
                     assert 0 <= previous[0] - wheels[0] <= max_brake_step, (hex(header), n * 5, previous, wheels)
                     if n == 161:
-                        assert cpu.mem_read(sym['ballPitHardStop'], 1)[0]
+                        assert cpu.mem_read(sym['ballPitStop'], 1)[0]
                     if wheels == (0, 0):
                         break
                 assert time_range[0] <= n * 5 <= time_range[1], (hex(header), n)
@@ -332,7 +434,7 @@ class Image:
 
 
 if __name__ == '__main__':
-    normal, stock = sys.argv[1:]
+    normal, stock, narrow = sys.argv[1:]
     try:
         candidate(stock)
     except ValueError as exc:
@@ -352,6 +454,7 @@ if __name__ == '__main__':
                 'EE_WriteVariable', 'HAL_FLASH_Program', 'HAL_FLASHEx_Erase',
                 'updateCurSpdLim', 'adcCalibLim'}.intersection(image.symbols)
     image.boot(BLANK, motion=True)
+    Image(narrow).boot(BLANK, motion=True, profile=2)
     image.boot(completed)  # Raw boot must use the image limits even with legacy records present.
     with tempfile.TemporaryDirectory() as tmp:
         lower = Path(tmp)/'lower.elf'
